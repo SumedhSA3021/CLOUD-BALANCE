@@ -685,11 +685,31 @@ async def _run_acceptance(base_url: str, admin_token: str) -> list[CheckResult]:
             for w in ("worker-1", "worker-2", "worker-3")
         ]
         recomputed = round(statistics.pstdev(w_busy), 2) if lrows else -1.0
-        csv_val = float(sum_by_id[run.test_id]["busy_time_stddev"]) if run.test_id in sum_by_id else -2.0
-        ok = abs(recomputed - csv_val) <= 0.01
+        srow = sum_by_id.get(run.test_id)
+        csv_val = float(srow["busy_time_stddev"]) if srow else -2.0
+        ok_rows = [r for r in lrows if r.get("status") == "ok"]
+        ok_totals = sorted(float(r["total_ms"]) for r in ok_rows if r.get("total_ms"))
+        recomp_avg = round(statistics.mean(ok_totals), 2) if ok_totals else 0.0
+        p95_idx = round((len(ok_totals) - 1) * 0.95) if ok_totals else 0
+        recomp_p95 = round(ok_totals[p95_idx], 2) if ok_totals else 0.0
+        dur = float(srow["duration_s"]) if srow and float(srow.get("duration_s") or 0) > 0 else 1.0
+        recomp_goodput = round(len(ok_rows) / dur, 2)
+        csv_avg = float(srow["avg_ms"]) if srow else -1.0
+        csv_p95 = float(srow["p95_ms"]) if srow else -1.0
+        csv_goodput = float(srow["goodput_rps"]) if srow and srow.get("goodput_rps") else -1.0
+        ok = (
+            srow is not None
+            and abs(recomputed - csv_val) <= 0.01
+            and abs(recomp_avg - csv_avg) <= 0.01
+            and abs(recomp_p95 - csv_p95) <= 0.01
+            and abs(recomp_goodput - csv_goodput) <= 0.01
+        )
         f_ok = f_ok and ok
-        f_parts.append(f"{run.mode}: recomputed={recomputed}, csv={csv_val}, worker_busy={[round(x, 2) for x in w_busy]}")
-    results.append(CheckResult("F", "Recomputed busy_time_stddev matches CSV", f_ok, "; ".join(f_parts)))
+        f_parts.append(
+            f"{run.mode}: std={recomputed}=={csv_val}, ok_avg={recomp_avg}=={csv_avg}, "
+            f"ok_p95={recomp_p95}=={csv_p95}, goodput={recomp_goodput}=={csv_goodput}"
+        )
+    results.append(CheckResult("F", "Recomputed busy_time_stddev & ok-only metrics match CSV", f_ok, "; ".join(f_parts)))
 
     # Check G
     g_ok = lock_probe == (409, 409)
@@ -737,12 +757,35 @@ async def _run_acceptance(base_url: str, admin_token: str) -> list[CheckResult]:
     results.append(_check_k_secrets())
 
     # Check L
+    expected_prefix_19 = [
+        "test_id", "mode", "seed", "duration_s", "lambda_per_client", "heavy_ratio",
+        "requests", "failed", "avg_ms", "p50_ms", "p95_ms", "max_ms", "max_queue_ms",
+        "throughput_rps", "worker1_busy_ms", "worker2_busy_ms", "worker3_busy_ms",
+        "busy_time_stddev", "clients_seen",
+    ]
     l_cols_ok = (len(log_header) == 22 and log_header == TEST_LOG_COLUMNS) and (
-        len(sum_header) == 19 and sum_header == TEST_SUMMARY_COLUMNS
+        len(sum_header) == 25
+        and sum_header == TEST_SUMMARY_COLUMNS
+        and sum_header[:19] == expected_prefix_19
     )
     clients_seen_vals = {
         sum_by_id[run.test_id].get("clients_seen") for run in (milp_run, rr_run) if run.test_id in sum_by_id
     }
+    breakdown_ok = all(
+        run.test_id in sum_by_id
+        and (
+            int(sum_by_id[run.test_id]["ok_count"])
+            + int(sum_by_id[run.test_id]["rejected_503_count"])
+            + int(sum_by_id[run.test_id]["other_failed_count"])
+            == int(sum_by_id[run.test_id]["requests"])
+        )
+        and (
+            int(sum_by_id[run.test_id]["rejected_503_count"])
+            + int(sum_by_id[run.test_id]["other_failed_count"])
+            == int(sum_by_id[run.test_id]["failed"])
+        )
+        for run in (milp_run, rr_run)
+    )
     script_rows = [
         r
         for r in log_dict_rows
@@ -760,15 +803,22 @@ async def _run_acceptance(base_url: str, admin_token: str) -> list[CheckResult]:
         for k, v in row.items()
         if str(v).strip() == "None"
     ]
-    l_ok = l_cols_ok and clients_seen_vals == {"3"} and script_fields_ok and web_blank_ok and len(capital_none_hits) == 0
+    l_ok = (
+        l_cols_ok
+        and breakdown_ok
+        and clients_seen_vals == {"3"}
+        and script_fields_ok
+        and web_blank_ok
+        and len(capital_none_hits) == 0
+    )
     results.append(
         CheckResult(
             "L",
-            "CSV 22/19 headers, client_rate/type, blank web, no 'None'",
+            "CSV 22/25 headers, breakdown/fallback cols, client_rate/type, blank web, no 'None'",
             l_ok,
-            f"log_cols={len(log_header)}, summary_cols={len(sum_header)}, clients_seen={clients_seen_vals}, "
-            f"script_rows_filled={len(script_rows)}({script_fields_ok}), web_rows_blank={len(none_rows)}({web_blank_ok}), "
-            f"literal_None_cells={len(capital_none_hits)}",
+            f"log_cols={len(log_header)}, summary_cols={len(sum_header)}, breakdown_ok={breakdown_ok}, "
+            f"clients_seen={clients_seen_vals}, script_rows_filled={len(script_rows)}({script_fields_ok}), "
+            f"web_rows_blank={len(none_rows)}({web_blank_ok}), literal_None_cells={len(capital_none_hits)}",
         )
     )
 

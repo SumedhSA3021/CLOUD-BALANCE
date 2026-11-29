@@ -42,7 +42,7 @@ async def wait_for_armed_state(
     client_id: str,
     poll_interval: float = 0.5,
 ) -> dict[str, Any]:
-    """Poll /test/status until state == 'armed'."""
+    """Poll /test/status until state is 'armed' or 'running'."""
     print(f"[{client_id}] Polling {url}/test/status for active test...")
     last_state = None
     while True:
@@ -50,11 +50,11 @@ async def wait_for_armed_state(
             resp = await client.get(f"{url}/test/status", timeout=5.0)
             if resp.status_code == 200:
                 data = resp.json()
-                state = data.get("state", "idle")
+                state = str(data.get("state", "idle")).lower()
                 if state != last_state:
                     print(f"[{client_id}] Current test state: {state}")
                     last_state = state
-                if state == "armed":
+                if state in ("armed", "running"):
                     return data
         except (httpx.HTTPError, OSError, TimeoutError, ValueError) as e:
             print(f"[{client_id}] Polling note: {e}")
@@ -157,33 +157,49 @@ async def run_load_client(
         heavy_ratio = float(test_info.get("heavy_ratio", 0.3))
         seed = int(test_info.get("seed", 42))
         start_at = float(test_info.get("start_at", time.time()))
+        raw_server_time = test_info.get("server_time")
+        now = time.time()
+        server_offset = (
+            float(raw_server_time) - now if isinstance(raw_server_time, (int, float)) else 0.0
+        )
 
         print(
-            f"[{resolved_client_id}] Test Armed: test_id={test_id}, mode={mode}, duration={duration_s}s, "
-            f"lambda={lambda_rate}, heavy_ratio={heavy_ratio}, seed={seed}, start_at={start_at}"
+            f"[{resolved_client_id}] Test Active ({test_info.get('state')}): test_id={test_id}, "
+            f"mode={mode}, duration={duration_s}s, lambda={lambda_rate}, "
+            f"heavy_ratio={heavy_ratio}, seed={seed}, start_at={start_at}"
         )
 
         # 2. Build full schedule BEFORE starting, deterministically from seed + laptop_no
-        schedule = build_deterministic_schedule(
+        full_schedule = build_deterministic_schedule(
             duration_s=duration_s,
             lambda_rate=lambda_rate,
             heavy_ratio=heavy_ratio,
             seed=seed,
             laptop_no=laptop_no,
         )
-        print(
-            f"[{resolved_client_id}] Generated {len(schedule)} scheduled tasks "
-            f"(seed={seed + laptop_no}) for {duration_s}s."
-        )
 
-        # 3. Sleep until start_at
-        now = time.time()
-        delay_to_start = start_at - now
+        # 3. Sleep until start_at or fast-forward elapsed schedule when joining during running
+        est_server_now = time.time() + server_offset
+        delay_to_start = start_at - est_server_now
         if delay_to_start > 0:
             print(f"[{resolved_client_id}] Sleeping {delay_to_start:.2f}s until start_at ({start_at})...")
             await asyncio.sleep(delay_to_start)
+            elapsed_offset = 0.0
+            schedule = full_schedule
+        else:
+            elapsed_offset = max(0.0, -delay_to_start)
+            schedule = [
+                (offset - elapsed_offset, task_type)
+                for offset, task_type in full_schedule
+                if offset >= elapsed_offset
+            ]
+        effective_duration = max(0.0, duration_s - elapsed_offset)
+        print(
+            f"[{resolved_client_id}] Scheduled {len(schedule)} tasks "
+            f"(seed={seed + laptop_no}, remaining={effective_duration:.2f}s)."
+        )
 
-        # 4. Send tasks asynchronously without waiting for replies; stop at duration_s or test end
+        # 4. Send tasks asynchronously without waiting for replies; stop at deadline or test end
         start_mono = time.monotonic()
         counter = {"ok": 0, "failed": 0}
         in_flight_tasks: list[asyncio.Task[None]] = []
@@ -195,7 +211,7 @@ async def run_load_client(
         print(f"[{resolved_client_id}] Beginning workload dispatch...")
         try:
             for offset, task_type in schedule:
-                if stop_event.is_set() or (time.monotonic() - start_mono) >= duration_s:
+                if stop_event.is_set() or (time.monotonic() - start_mono) >= effective_duration:
                     break
 
                 target_mono = start_mono + offset
@@ -207,7 +223,7 @@ async def run_load_client(
                     except TimeoutError:
                         pass
 
-                if stop_event.is_set() or (time.monotonic() - start_mono) >= duration_s:
+                if stop_event.is_set() or (time.monotonic() - start_mono) >= effective_duration:
                     break
 
                 t = asyncio.create_task(

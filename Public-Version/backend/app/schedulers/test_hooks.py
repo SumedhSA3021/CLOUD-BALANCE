@@ -13,7 +13,7 @@ from typing import Any
 
 from app.core.redis_client import DualRedisClient
 from app.schedulers.base import InFlightTracker
-from app.schedulers.ortools_milp import reset_solver_call_count
+from app.schedulers.ortools_milp import reset_fallback_call_count, reset_solver_call_count
 
 _TEST_RUNNING: bool = False
 _TEST_MODE: str | None = None
@@ -84,8 +84,9 @@ def start_test(
     _TEST_ID = test_id
     _TEST_METADATA = metadata or {}
 
-    # 1. Reset OR-Tools solver call count
+    # 1. Reset OR-Tools solver & fallback call counts
     reset_solver_call_count()
+    reset_fallback_call_count()
 
     # 1b. Reset live dispatch statistics
     from app.core.live_stats import live_dispatch_tracker

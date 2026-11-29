@@ -13,14 +13,16 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import io
 import secrets
 import time
 import uuid
+from collections import deque
 from enum import StrEnum
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.logger import (
@@ -35,6 +37,7 @@ from app.core.logger import (
 from app.core.logging import get_logger
 from app.core.security import resolve_app_settings, verify_admin_token
 from app.core.simulator import simulator_manager
+from app.schedulers.ortools_milp import get_fallback_call_count
 from app.schedulers.test_hooks import (
     ModeLockedError,
     end_test,
@@ -70,6 +73,12 @@ class StartTestRequest(BaseModel):
     heavy_ratio: float = Field(default=0.3, ge=0.0, le=1.0)
     seed: int = Field(default=42)
     load_source: str = Field(default="external", description="'external' or 'simulator'")
+    arming_delay_sec: float | None = Field(
+        default=None,
+        ge=3.0,
+        le=30.0,
+        description="Optional arming delay before start_at (3..30s; defaults to 5.0s).",
+    )
 
     @field_validator("mode", mode="before")
     @classmethod
@@ -107,6 +116,15 @@ class TestStatusResponse(BaseModel):
     sent: int | None = 0
     ok: int | None = 0
     failed: int | None = 0
+    server_time: float | None = None
+
+
+class RegisteredClientsResponse(BaseModel):
+    """Response for GET /admin/test/clients."""
+
+    count: int
+    clients: list[str]
+    window_sec: float
 
 
 class ActiveTestManager:
@@ -125,16 +143,61 @@ class ActiveTestManager:
         self.counters: dict[str, int] = {"sent": 0, "ok": 0, "failed": 0}
         self.arming_delay_sec: float = 5.0
         self.drain_timeout_sec: float = 15.0
+        self.client_ready_window_sec: float = 10.0
+        self._ready_clients: dict[str, float] = {}
         self._active_tasks: dict[str, dict[str, Any]] = {}
         self._timed_out_task_ids: set[str] = set()
+        self._sealed_test_ids: deque[str] = deque(maxlen=256)
         self._finalizing_test_id: str | None = None
+        self._stop_requested: bool = False
+        self._app_state: Any = None
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
 
+    def record_client_poll(self, client_id: str | None, sync: bool | None) -> None:
+        """Track synced /client portals polling GET /test/status."""
+        if not client_id:
+            return
+        cid = client_id.strip()[:64]
+        if not cid:
+            return
+        if sync is False:
+            self._ready_clients.pop(cid, None)
+        elif sync is True:
+            self._ready_clients[cid] = time.time()
+
+    def clear_ready_clients(self, max_age_sec: float | None = None) -> None:
+        """Clear all registered client heartbeats or prune entries older than `max_age_sec`."""
+        if max_age_sec is None:
+            self._ready_clients.clear()
+            return
+        cutoff = time.time() - max(0.0, float(max_age_sec))
+        self._ready_clients = {
+            cid: ts for cid, ts in self._ready_clients.items() if ts > cutoff
+        }
+
+    def get_ready_clients(self, window_sec: float | None = None) -> list[str]:
+        """Return sorted client IDs synced within the readiness window."""
+        win = self.client_ready_window_sec if window_sec is None else max(0.0, float(window_sec))
+        cutoff = time.time() - win
+        self._ready_clients = {
+            cid: ts for cid, ts in self._ready_clients.items() if ts >= cutoff
+        }
+        return sorted(self._ready_clients.keys())
+
     def register_inflight_task(self, task_id: str, entry: dict[str, Any]) -> None:
         """Track an active test request so draining leftovers can log status=timeout."""
         self._active_tasks[task_id] = entry
+
+    def seal_test(self, test_id: str | None) -> None:
+        """Mark a test_id as finalized so late-arriving tasks cannot append post-summary CSV rows."""
+        if test_id and test_id != "none" and test_id not in self._sealed_test_ids:
+            self._sealed_test_ids.append(test_id)
+
+    def is_test_sealed(self, test_id: str | None) -> bool:
+        """Return True if test_id has already been sealed for summary generation."""
+        return bool(test_id and test_id != "none" and test_id in self._sealed_test_ids)
 
     def update_inflight_worker(
         self,
@@ -152,13 +215,13 @@ class ActiveTestManager:
             entry["worker_cpu_pct_at_dispatch"] = worker_cpu_pct
             entry["failover"] = failover
 
-    def complete_inflight_task(self, task_id: str) -> bool:
-        """Mark task complete; return False if drain timeout already logged it as timeout."""
+    def complete_inflight_task(self, task_id: str, test_id: str | None = None) -> bool:
+        """Mark task complete; return False if drain timed it out or test_id is already sealed."""
         if task_id in self._timed_out_task_ids:
             self._timed_out_task_ids.discard(task_id)
             return False
         self._active_tasks.pop(task_id, None)
-        return True
+        return not self.is_test_sealed(test_id)
 
     def _get_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -192,6 +255,7 @@ class ActiveTestManager:
             "sent": self.counters["sent"],
             "ok": self.counters["ok"],
             "failed": self.counters["failed"],
+            "server_time": round(time.time(), 3),
         }
 
     async def start(
@@ -214,7 +278,12 @@ class ActiveTestManager:
             heavy_ratio = float(req.heavy_ratio)
             seed = int(req.seed)
             load_source = req.load_source
-            start_at = round(time.time() + self.arming_delay_sec, 3)
+            effective_arming_delay = (
+                float(req.arming_delay_sec)
+                if req.arming_delay_sec is not None
+                else self.arming_delay_sec
+            )
+            start_at = round(time.time() + effective_arming_delay, 3)
 
             redis_client = getattr(resolved_state, "redis_client", None)
             in_flight = getattr(resolved_state, "in_flight_tracker", None)
@@ -251,6 +320,8 @@ class ActiveTestManager:
             self.counters = {"sent": 0, "ok": 0, "failed": 0}
             self._active_tasks.clear()
             self._timed_out_task_ids.clear()
+            self._stop_requested = False
+            self._app_state = app_state
             self.start_at = start_at
             self.state = TestState.ARMED
 
@@ -258,12 +329,66 @@ class ActiveTestManager:
             self._lifecycle_task = asyncio.create_task(self._run_lifecycle(app_state))
             return self.get_status()
 
+    async def _drain_inflight_tasks(self, app_state: Any) -> None:
+        """Transition to DRAINING, wait for active tasks up to drain_timeout_sec, and log leftovers."""
+        self.state = TestState.DRAINING
+        logger.info("test_lifecycle_draining", test_id=self.test_id)
+        drain_deadline = time.time() + self.drain_timeout_sec
+        resolved_state = getattr(app_state, "state", app_state) if app_state is not None else None
+        in_flight = getattr(resolved_state, "in_flight_tracker", None) if resolved_state is not None else None
+
+        while time.time() < drain_deadline:
+            active = len(self._active_tasks)
+            if in_flight is not None:
+                for w in ("worker-1", "worker-2", "worker-3"):
+                    active += in_flight.get_count(w)
+            if active == 0:
+                break
+            await asyncio.sleep(0.05)
+
+        if self._active_tasks:
+            for leftover_id, entry in list(self._active_tasks.items()):
+                self._active_tasks.pop(leftover_id, None)
+                self._timed_out_task_ids.add(leftover_id)
+                elapsed_ms = round((time.monotonic() - float(entry["start_mono"])) * 1000.0, 2)
+                log_task_record(
+                    test_id=str(entry["test_id"]),
+                    mode=str(entry["mode"]),
+                    seed=entry["seed"],
+                    duration_s=entry["duration_s"],
+                    lambda_per_client=entry["lambda_per_client"],
+                    heavy_ratio=entry["heavy_ratio"],
+                    client_id=str(entry["client_id"]),
+                    task_id=leftover_id,
+                    task_type=str(entry["task_type"]),
+                    sent_at=entry["sent_at"],
+                    scheduler_used=str(entry["scheduler_used"]),
+                    dispatch_seq=entry["dispatch_seq"],
+                    assigned_worker=str(entry["assigned_worker"]),
+                    worker_inflight_at_dispatch=entry["worker_inflight_at_dispatch"],
+                    worker_cpu_pct_at_dispatch=entry["worker_cpu_pct_at_dispatch"],
+                    queue_ms=0.0,
+                    exec_ms=0.0,
+                    total_ms=elapsed_ms,
+                    status="timeout",
+                    failover=bool(entry.get("failover", False)),
+                    client_rate=entry.get("client_rate"),
+                    client_task_type=entry.get("client_task_type"),
+                )
+                self.record_task_result("timeout")
+
+        if in_flight is not None:
+            in_flight.clear()
+
     async def stop(self) -> dict[str, Any]:
         async with self._get_lock():
             if self.state == TestState.IDLE:
                 return self.get_status()
 
-            # Cancel internal simulator if running
+            self._stop_requested = True
+            self.state = TestState.DRAINING
+
+            # Cancel internal simulator spawning if running
             await simulator_manager.stop()
 
             task = self._lifecycle_task
@@ -275,6 +400,7 @@ class ActiveTestManager:
                 except (asyncio.CancelledError, Exception):
                     pass
 
+            await self._drain_inflight_tasks(self._app_state)
             await self._finalize_async()
             return self.get_status()
 
@@ -314,60 +440,14 @@ class ActiveTestManager:
                 await simulator_manager.stop_spawning()
 
             # 3. Draining: wait up to 15s (configurable) for in-flight tasks; mark leftovers timeout
-            self.state = TestState.DRAINING
-            logger.info("test_lifecycle_draining", test_id=self.test_id)
-            drain_deadline = time.time() + self.drain_timeout_sec
-            resolved_state = getattr(app_state, "state", app_state)
-            in_flight = getattr(resolved_state, "in_flight_tracker", None)
-
-            while time.time() < drain_deadline:
-                active = len(self._active_tasks)
-                if in_flight is not None:
-                    for w in ("worker-1", "worker-2", "worker-3"):
-                        active += in_flight.get_count(w)
-                if active == 0:
-                    break
-                await asyncio.sleep(0.1)
-
-            if self._active_tasks:
-                for leftover_id, entry in list(self._active_tasks.items()):
-                    self._active_tasks.pop(leftover_id, None)
-                    self._timed_out_task_ids.add(leftover_id)
-                    elapsed_ms = round((time.monotonic() - float(entry["start_mono"])) * 1000.0, 2)
-                    log_task_record(
-                        test_id=str(entry["test_id"]),
-                        mode=str(entry["mode"]),
-                        seed=entry["seed"],
-                        duration_s=entry["duration_s"],
-                        lambda_per_client=entry["lambda_per_client"],
-                        heavy_ratio=entry["heavy_ratio"],
-                        client_id=str(entry["client_id"]),
-                        task_id=leftover_id,
-                        task_type=str(entry["task_type"]),
-                        sent_at=entry["sent_at"],
-                        scheduler_used=str(entry["scheduler_used"]),
-                        dispatch_seq=entry["dispatch_seq"],
-                        assigned_worker=str(entry["assigned_worker"]),
-                        worker_inflight_at_dispatch=entry["worker_inflight_at_dispatch"],
-                        worker_cpu_pct_at_dispatch=entry["worker_cpu_pct_at_dispatch"],
-                        queue_ms=0.0,
-                        exec_ms=0.0,
-                        total_ms=elapsed_ms,
-                        status="timeout",
-                        failover=bool(entry.get("failover", False)),
-                        client_rate=entry.get("client_rate"),
-                        client_task_type=entry.get("client_task_type"),
-                    )
-                    self.record_task_result("timeout")
-
-            if in_flight is not None:
-                in_flight.clear()
+            await self._drain_inflight_tasks(app_state)
 
         except asyncio.CancelledError:
             pass
         finally:
             await simulator_manager.stop()
-            await self._finalize_async()
+            if not self._stop_requested:
+                await self._finalize_async()
 
     def _capture_finalization_snapshot(self) -> tuple[str, str, int | str, float, float, float] | None:
         """Atomically claim active test metadata for summary writing before entering IDLE."""
@@ -400,11 +480,17 @@ class ActiveTestManager:
         end_test()
 
     async def _finalize_async(self) -> None:
-        """Write summary row BEFORE flipping state to IDLE so callers never race."""
+        """Seal test_id and write summary row BEFORE flipping state to IDLE so callers never race."""
         snap = self._capture_finalization_snapshot()
         try:
             if snap is not None:
                 tid, mode, seed, dur, lam, hr = snap
+                fb_count = (
+                    get_fallback_call_count()
+                    if str(mode).lower().strip() in ("milp", "ortools_milp")
+                    else 0
+                )
+                self.seal_test(tid)
                 try:
                     await asyncio.to_thread(
                         write_test_summary,
@@ -414,6 +500,7 @@ class ActiveTestManager:
                         duration_s=dur,
                         lambda_per_client=lam,
                         heavy_ratio=hr,
+                        milp_fallback_count=fb_count,
                     )
                 except Exception as e:
                     logger.error("test_summary_write_error", error=str(e))
@@ -426,6 +513,12 @@ class ActiveTestManager:
         try:
             if snap is not None:
                 tid, mode, seed, dur, lam, hr = snap
+                fb_count = (
+                    get_fallback_call_count()
+                    if str(mode).lower().strip() in ("milp", "ortools_milp")
+                    else 0
+                )
+                self.seal_test(tid)
                 try:
                     write_test_summary(
                         test_id=tid,
@@ -434,6 +527,7 @@ class ActiveTestManager:
                         duration_s=dur,
                         lambda_per_client=lam,
                         heavy_ratio=hr,
+                        milp_fallback_count=fb_count,
                     )
                 except Exception as e:
                     logger.error("test_summary_write_error", error=str(e))
@@ -498,9 +592,26 @@ async def admin_stop_test(
     return await test_manager.stop()
 
 
+@admin_router.get("/test/clients", response_model=RegisteredClientsResponse)
+async def get_registered_clients(
+    _auth: None = Depends(verify_admin_token),
+) -> RegisteredClientsResponse:
+    """List synced /client portals that polled /test/status recently."""
+    clients = test_manager.get_ready_clients()
+    return RegisteredClientsResponse(
+        count=len(clients),
+        clients=clients,
+        window_sec=test_manager.client_ready_window_sec,
+    )
+
+
 @public_test_router.get("/test/status", response_model=TestStatusResponse)
-async def get_test_status() -> dict[str, Any]:
+async def get_test_status(
+    client_id: str | None = Query(default=None, max_length=64),
+    sync: bool | None = Query(default=None),
+) -> dict[str, Any]:
     """Public status endpoint reporting state, test_id, and benchmark parameters."""
+    test_manager.record_client_poll(client_id, sync)
     return test_manager.get_status()
 
 
@@ -523,11 +634,16 @@ async def get_stats_summary(
 @admin_router.get("/stats/download")
 async def download_stats_summary(
     file: str = Query(default="summary", description="'summary' or 'log'"),
+    exclude_none: bool = Query(
+        default=False,
+        description="When file='log', exclude unattributed rows with test_id=='none'",
+    ),
     _auth: None = Depends(verify_admin_token),
-) -> FileResponse:
+) -> Response:
     """Download data/test_summary.csv or data/test_log.csv."""
     await asyncio.to_thread(csv_logger.flush)
-    if file.lower() in ("log", "test_log"):
+    is_log = file.lower() in ("log", "test_log")
+    if is_log:
         target_path = TEST_LOG_PATH
         filename = "test_log.csv"
         cols = TEST_LOG_COLUMNS
@@ -542,6 +658,21 @@ async def download_stats_summary(
             with open(target_path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
                 writer.writerow(cols)
+
+    if is_log and exclude_none:
+        buf = io.StringIO()
+        with csv_logger._lock, open(target_path, encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            writer = csv.DictWriter(buf, fieldnames=TEST_LOG_COLUMNS, extrasaction="ignore")
+            writer.writeheader()
+            for row in reader:
+                if row.get("test_id") != "none":
+                    writer.writerow({col: row.get(col, "") for col in TEST_LOG_COLUMNS})
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     return FileResponse(
         path=str(target_path),

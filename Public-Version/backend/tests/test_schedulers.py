@@ -151,8 +151,8 @@ def test_zero_workers_and_single_worker_and_empty_batch() -> None:
         assert res_no_tasks.meta.degraded is False
 
 
-def test_milp_infeasible_batch_triggers_degraded_fallback() -> None:
-    """When a batch exceeds cluster 85% CPU cap, MILP triggers degraded fallback and balances load."""
+def test_milp_above_cap_batch_solves_via_soft_slacks_and_balances() -> None:
+    """When a batch exceeds 85% soft CPU cap, MILP still solves globally via soft slacks and balances load."""
     workers = [
         make_worker("worker-1", cpu_pct=60.0),
         make_worker("worker-2", cpu_pct=65.0),
@@ -168,10 +168,9 @@ def test_milp_infeasible_batch_triggers_degraded_fallback() -> None:
     assignments, meta = milp.assign(batch, workers)
 
     assert len(assignments) == 3
-    assert meta.degraded is True
-    assert meta.status == "DEGRADED_FALLBACK"
-    assert meta.warning is not None
-    assert "MILP infeasible" in meta.warning
+    assert meta.degraded is False
+    assert meta.status in ("OPTIMAL", "FEASIBLE")
+    assert meta.warning is None
     # Both workers should be used rather than piling all 3 onto one worker
     assert set(assignments.values()) == {"worker-1", "worker-2"}
 

@@ -6,7 +6,9 @@ import {
   CheckCircle2,
   Cpu,
   Play,
+  Radio,
   Square,
+  WifiOff,
 } from "lucide-react";
 import {
   ApiError,
@@ -25,6 +27,8 @@ import {
 const STORAGE_CLIENT_ID_KEY = "cloudbalance_client_id";
 const MIN_RATE = 0.5;
 const MAX_RATE = 10;
+const STATUS_POLL_MS = 1500;
+const MAX_CATCHUP_BURST = 3;
 
 export function sampleExponentialGapMs(
   ratePerSec: number,
@@ -32,6 +36,25 @@ export function sampleExponentialGapMs(
 ): number {
   const safeU = Math.min(1 - 1e-12, Math.max(0, rand()));
   return (-Math.log(Math.max(1e-12, 1 - safeU)) / ratePerSec) * 1000;
+}
+
+function hashClientId(clientId: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < clientId.length; i += 1) {
+    hash ^= clientId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function createSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 function resolveClientId(search: string): string {
@@ -53,6 +76,15 @@ function resolveClientId(search: string): string {
   }
 }
 
+interface ActiveRunConfig {
+  mode: "manual" | "sync";
+  rate: number;
+  fixedType: "light" | "heavy";
+  heavyRatio: number;
+  rand: () => number;
+  testId: string | null;
+}
+
 export const ClientLoadPage: React.FC = () => {
   const clientId = useMemo(
     () =>
@@ -62,9 +94,11 @@ export const ClientLoadPage: React.FC = () => {
     []
   );
 
+  const [syncWithAdmin, setSyncWithAdmin] = useState<boolean>(true);
   const [rateInput, setRateInput] = useState<string>("3");
   const [taskType, setTaskType] = useState<"light" | "heavy">("light");
   const [running, setRunning] = useState<boolean>(false);
+  const [armedWait, setArmedWait] = useState<boolean>(false);
 
   const [sent, setSent] = useState<number>(0);
   const [ok, setOk] = useState<number>(0);
@@ -77,12 +111,25 @@ export const ClientLoadPage: React.FC = () => {
   const [drainNotice, setDrainNotice] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
   const [testStatus, setTestStatus] = useState<TestStatusResponse | null>(null);
+  const [controllerUnreachable, setControllerUnreachable] = useState<boolean>(false);
 
+  const syncWithAdminRef = useRef<boolean>(true);
   const runningRef = useRef<boolean>(false);
+  const armedWaitRef = useRef<boolean>(false);
   const timerRef = useRef<number | null>(null);
+  const armTimerRef = useRef<number | null>(null);
+  const deadlineTimerRef = useRef<number | null>(null);
   const tickIntervalRef = useRef<number | null>(null);
   const startTimeRef = useRef<number>(0);
+  const nextDueWallMsRef = useRef<number>(0);
+  const deadlineWallMsRef = useRef<number>(Number.POSITIVE_INFINITY);
+  const armedTargetWallMsRef = useRef<number | null>(null);
+  const armedStatusRef = useRef<TestStatusResponse | null>(null);
   const runEpochRef = useRef<number>(0);
+  const clockOffsetMsRef = useRef<number>(0);
+  const activeSyncTestIdRef = useRef<string | null>(null);
+  const handledSyncTestIdRef = useRef<string | null>(null);
+  const activeRunConfigRef = useRef<ActiveRunConfig | null>(null);
 
   const parsedRate = Number(rateInput);
   const isRateValid =
@@ -93,54 +140,57 @@ export const ClientLoadPage: React.FC = () => {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
+    if (armTimerRef.current !== null) {
+      window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = null;
+    }
+    if (deadlineTimerRef.current !== null) {
+      window.clearTimeout(deadlineTimerRef.current);
+      deadlineTimerRef.current = null;
+    }
     if (tickIntervalRef.current !== null) {
       window.clearInterval(tickIntervalRef.current);
       tickIntervalRef.current = null;
     }
   }, []);
 
-  const stopLoop = useCallback(() => {
-    runningRef.current = false;
-    runEpochRef.current += 1;
-    clearTimers();
-    if (startTimeRef.current > 0) {
-      setElapsedMs(Math.max(0, Date.now() - startTimeRef.current));
-    }
-    setRunning(false);
-  }, [clearTimers]);
+  const stopLoop = useCallback(
+    (notice?: string) => {
+      if (activeSyncTestIdRef.current) {
+        handledSyncTestIdRef.current = activeSyncTestIdRef.current;
+      }
+      runningRef.current = false;
+      armedWaitRef.current = false;
+      activeSyncTestIdRef.current = null;
+      activeRunConfigRef.current = null;
+      armedTargetWallMsRef.current = null;
+      armedStatusRef.current = null;
+      deadlineWallMsRef.current = Number.POSITIVE_INFINITY;
+      runEpochRef.current += 1;
+      clearTimers();
+      if (startTimeRef.current > 0) {
+        setElapsedMs(Math.max(0, Date.now() - startTimeRef.current));
+      }
+      setArmedWait(false);
+      setRunning(false);
+      if (notice !== undefined) {
+        setDrainNotice(notice);
+      }
+    },
+    [clearTimers]
+  );
 
   useEffect(() => {
     return () => {
       runningRef.current = false;
+      armedWaitRef.current = false;
       clearTimers();
     };
   }, [clearTimers]);
 
-  useEffect(() => {
-    let active = true;
-    const poll = async () => {
-      try {
-        const res = await fetchTestStatus();
-        if (active) {
-          setTestStatus(res);
-        }
-      } catch {
-        // Non-fatal: controller may be restarting or unreachable briefly
-      }
-    };
-    void poll();
-    const id = window.setInterval(() => {
-      void poll();
-    }, 2000);
-    return () => {
-      active = false;
-      window.clearInterval(id);
-    };
-  }, []);
-
   const dispatchSingleTask = useCallback(
     async (rate: number, selectedType: "light" | "heavy", epoch: number) => {
-      const sentAtSec = Date.now() / 1000;
+      const sentAtSec = (Date.now() + clockOffsetMsRef.current) / 1000;
       const requestBody =
         selectedType === "heavy"
           ? buildHeavyHashRequest(
@@ -166,13 +216,12 @@ export const ClientLoadPage: React.FC = () => {
         setOk((prev) => prev + 1);
         setLatencySumMs((prev) => prev + res.total_ms);
         setLastWorker(res.assigned_worker);
-        setDrainNotice(null);
         setLastError(null);
       } catch (err) {
         if (runEpochRef.current !== epoch) return;
         setFailed((prev) => prev + 1);
         if (err instanceof ApiError && err.status === 409) {
-          setDrainNotice("Test finishing, try again in a few seconds.");
+          stopLoop("Test finishing, try again in a few seconds.");
         } else {
           setLastError(
             err instanceof Error ? err.message : "Task request failed"
@@ -180,54 +229,427 @@ export const ClientLoadPage: React.FC = () => {
         }
       }
     },
-    [clientId]
+    [clientId, stopLoop]
   );
 
-  const handleStart = () => {
-    if (runningRef.current) return;
+  const scheduleNextTick = useCallback(
+    (epoch: number) => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      const runStep = (catchUpTriggered: boolean) => {
+        if (!runningRef.current || runEpochRef.current !== epoch) return;
+        const cfg = activeRunConfigRef.current;
+        if (!cfg) return;
+
+        const now = Date.now();
+        if (now >= deadlineWallMsRef.current) {
+          stopLoop("Test duration reached — client stopped.");
+          return;
+        }
+
+        let burst = 0;
+        const maxBurst = catchUpTriggered ? MAX_CATCHUP_BURST : 1;
+        while (
+          runningRef.current &&
+          runEpochRef.current === epoch &&
+          nextDueWallMsRef.current <= now &&
+          burst < maxBurst
+        ) {
+          if (nextDueWallMsRef.current >= deadlineWallMsRef.current) {
+            stopLoop("Test duration reached — client stopped.");
+            return;
+          }
+          const roll = cfg.rand();
+          const chosenType: "light" | "heavy" =
+            cfg.mode === "sync"
+              ? roll < cfg.heavyRatio
+                ? "heavy"
+                : "light"
+              : cfg.fixedType;
+          void dispatchSingleTask(cfg.rate, chosenType, epoch);
+          nextDueWallMsRef.current += sampleExponentialGapMs(cfg.rate, cfg.rand);
+          burst += 1;
+        }
+
+        // If browser sleep left nextDue behind now even after burst cap, fast-forward cleanly.
+        let guard = 0;
+        while (nextDueWallMsRef.current <= now && guard < 10000) {
+          if (cfg.mode === "sync") {
+            cfg.rand();
+          }
+          nextDueWallMsRef.current += sampleExponentialGapMs(cfg.rate, cfg.rand);
+          guard += 1;
+        }
+
+        if (!runningRef.current || runEpochRef.current !== epoch) return;
+        if (nextDueWallMsRef.current >= deadlineWallMsRef.current) {
+          return;
+        }
+
+        const delayMs = Math.max(0, nextDueWallMsRef.current - Date.now());
+        timerRef.current = window.setTimeout(() => runStep(false), delayMs);
+      };
+
+      if (nextDueWallMsRef.current >= deadlineWallMsRef.current) return;
+      const initialDelay = Math.max(0, nextDueWallMsRef.current - Date.now());
+      timerRef.current = window.setTimeout(() => runStep(false), initialDelay);
+    },
+    [dispatchSingleTask, stopLoop]
+  );
+
+  const beginRun = useCallback(
+    (
+      config: ActiveRunConfig,
+      startWallMs: number,
+      deadlineWallMs: number
+    ) => {
+      if (runningRef.current) return;
+      const now = Date.now();
+      if (now >= deadlineWallMs) {
+        if (config.testId) {
+          handledSyncTestIdRef.current = config.testId;
+        }
+        return;
+      }
+
+      clearTimers();
+      setValidationError(null);
+      setDrainNotice(null);
+      setLastError(null);
+      setSent(0);
+      setOk(0);
+      setFailed(0);
+      setLatencySumMs(0);
+      setLastWorker(null);
+      setElapsedMs(0);
+
+      const epoch = runEpochRef.current + 1;
+      runEpochRef.current = epoch;
+      runningRef.current = true;
+      armedWaitRef.current = false;
+      activeSyncTestIdRef.current = config.mode === "sync" ? config.testId : null;
+      activeRunConfigRef.current = config;
+      armedTargetWallMsRef.current = null;
+      armedStatusRef.current = null;
+      startTimeRef.current = now;
+      deadlineWallMsRef.current = deadlineWallMs;
+
+      // Place first arrival on deterministic deadline-anchored timeline.
+      let cursorMs = startWallMs + sampleExponentialGapMs(config.rate, config.rand);
+      let catchupGuard = 0;
+      while (cursorMs < now && catchupGuard < 50000) {
+        if (config.mode === "sync") {
+          config.rand();
+        }
+        cursorMs += sampleExponentialGapMs(config.rate, config.rand);
+        catchupGuard += 1;
+      }
+      nextDueWallMsRef.current = cursorMs;
+
+      setArmedWait(false);
+      setRunning(true);
+
+      tickIntervalRef.current = window.setInterval(() => {
+        if (!runningRef.current || runEpochRef.current !== epoch) return;
+        const curNow = Date.now();
+        setElapsedMs(Math.max(0, curNow - startTimeRef.current));
+        if (curNow >= deadlineWallMsRef.current) {
+          stopLoop("Test duration reached — client stopped.");
+        }
+      }, 250);
+
+      if (Number.isFinite(deadlineWallMs)) {
+        const remainingMs = Math.max(0, deadlineWallMs - now);
+        deadlineTimerRef.current = window.setTimeout(() => {
+          if (runningRef.current && runEpochRef.current === epoch) {
+            stopLoop("Test duration reached — client stopped.");
+          }
+        }, remainingMs);
+      }
+
+      scheduleNextTick(epoch);
+    },
+    [clearTimers, scheduleNextTick, stopLoop]
+  );
+
+  const startSyncedFromStatus = useCallback(
+    (status: TestStatusResponse) => {
+      const tid = status.test_id ?? "synced-test";
+      if (handledSyncTestIdRef.current === tid) return;
+      if (runningRef.current && activeSyncTestIdRef.current === tid) return;
+
+      const lambda = Number(status.lambda_per_client ?? 3);
+      const safeRate = Number.isFinite(lambda) && lambda > 0 ? lambda : 3;
+      const rawHeavy = Number(status.heavy_ratio ?? 0.3);
+      const safeHeavy = Number.isFinite(rawHeavy)
+        ? Math.min(1, Math.max(0, rawHeavy))
+        : 0.3;
+      const durationS = Number(status.duration_s ?? 30);
+      const safeDurationMs =
+        Number.isFinite(durationS) && durationS > 0 ? durationS * 1000 : 30000;
+      const baseSeed = Number(status.seed ?? 42);
+      const safeSeed = Number.isFinite(baseSeed) ? Math.trunc(baseSeed) : 42;
+      const rng = createSeededRng((safeSeed + hashClientId(clientId)) >>> 0);
+
+      const startWallMs =
+        typeof status.start_at === "number" && Number.isFinite(status.start_at)
+          ? status.start_at * 1000 - clockOffsetMsRef.current
+          : Date.now();
+      const deadlineWallMs = startWallMs + safeDurationMs;
+
+      beginRun(
+        {
+          mode: "sync",
+          rate: safeRate,
+          fixedType: "light",
+          heavyRatio: safeHeavy,
+          rand: rng,
+          testId: tid,
+        },
+        startWallMs,
+        deadlineWallMs
+      );
+    },
+    [beginRun, clientId]
+  );
+
+  const reconcileSyncState = useCallback(
+    (res: TestStatusResponse) => {
+      if (!syncWithAdminRef.current) return;
+
+      const state = res.state;
+      const tid = res.test_id ?? "synced-test";
+
+      if (state !== "armed" && state !== "running") {
+        if (runningRef.current || armedWaitRef.current) {
+          const msg =
+            state === "draining"
+              ? "Test finishing, try again in a few seconds."
+              : "Admin test ended — client stopped.";
+          stopLoop(msg);
+        }
+        return;
+      }
+
+      if (handledSyncTestIdRef.current === tid) {
+        return;
+      }
+
+      if (runningRef.current) {
+        if (activeSyncTestIdRef.current !== tid) {
+          stopLoop();
+        } else {
+          return;
+        }
+      }
+
+      const startWallMs =
+        typeof res.start_at === "number" && Number.isFinite(res.start_at)
+          ? res.start_at * 1000 - clockOffsetMsRef.current
+          : Date.now();
+      const durationMs =
+        typeof res.duration_s === "number" && res.duration_s > 0
+          ? res.duration_s * 1000
+          : 30000;
+      const deadlineWallMs = startWallMs + durationMs;
+      const now = Date.now();
+
+      if (now >= deadlineWallMs) {
+        handledSyncTestIdRef.current = tid;
+        if (armedWaitRef.current) {
+          stopLoop("Test duration already elapsed.");
+        }
+        return;
+      }
+
+      if (state === "armed" && startWallMs > now) {
+        if (
+          armedWaitRef.current &&
+          armedStatusRef.current?.test_id === res.test_id &&
+          armedTargetWallMsRef.current !== null &&
+          Math.abs(armedTargetWallMsRef.current - startWallMs) < 250
+        ) {
+          return;
+        }
+        if (armTimerRef.current !== null) {
+          window.clearTimeout(armTimerRef.current);
+          armTimerRef.current = null;
+        }
+        armedWaitRef.current = true;
+        armedTargetWallMsRef.current = startWallMs;
+        armedStatusRef.current = res;
+        setArmedWait(true);
+        setDrainNotice(null);
+
+        const waitMs = Math.max(0, startWallMs - now);
+        armTimerRef.current = window.setTimeout(() => {
+          armTimerRef.current = null;
+          if (!syncWithAdminRef.current || !armedStatusRef.current) return;
+          startSyncedFromStatus(armedStatusRef.current);
+        }, waitMs);
+        return;
+      }
+
+      // Either state === "running" (join/catch-up) or start_at already reached during armed poll
+      startSyncedFromStatus(res);
+    },
+    [startSyncedFromStatus, stopLoop]
+  );
+
+  const pollNow = useCallback(async (): Promise<void> => {
+    try {
+      const res = await fetchTestStatus(clientId, syncWithAdminRef.current);
+      setControllerUnreachable(false);
+      if (typeof res.server_time === "number" && Number.isFinite(res.server_time)) {
+        clockOffsetMsRef.current = res.server_time * 1000 - Date.now();
+      }
+      setTestStatus(res);
+      reconcileSyncState(res);
+    } catch {
+      setControllerUnreachable(true);
+    }
+  }, [reconcileSyncState]);
+
+  useEffect(() => {
+    let active = true;
+    const runPoll = async () => {
+      if (!active) return;
+      await pollNow();
+    };
+    void runPoll();
+    const id = window.setInterval(() => {
+      void runPoll();
+    }, STATUS_POLL_MS);
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        return;
+      }
+      const now = Date.now();
+      if (
+        armedWaitRef.current &&
+        syncWithAdminRef.current &&
+        armedTargetWallMsRef.current !== null &&
+        armedStatusRef.current !== null &&
+        now >= armedTargetWallMsRef.current
+      ) {
+        if (armTimerRef.current !== null) {
+          window.clearTimeout(armTimerRef.current);
+          armTimerRef.current = null;
+        }
+        startSyncedFromStatus(armedStatusRef.current);
+      } else if (runningRef.current) {
+        setElapsedMs(Math.max(0, now - startTimeRef.current));
+        if (now >= deadlineWallMsRef.current) {
+          stopLoop("Test duration reached — client stopped.");
+        } else if (now >= nextDueWallMsRef.current) {
+          // Catch up missed overdue slot immediately on tab visibility restore
+          const epoch = runEpochRef.current;
+          if (timerRef.current !== null) {
+            window.clearTimeout(timerRef.current);
+            timerRef.current = null;
+          }
+          const cfg = activeRunConfigRef.current;
+          if (cfg) {
+            let burst = 0;
+            while (
+              runningRef.current &&
+              runEpochRef.current === epoch &&
+              nextDueWallMsRef.current <= now &&
+              nextDueWallMsRef.current < deadlineWallMsRef.current &&
+              burst < MAX_CATCHUP_BURST
+            ) {
+              const roll = cfg.rand();
+              const chosenType: "light" | "heavy" =
+                cfg.mode === "sync"
+                  ? roll < cfg.heavyRatio
+                    ? "heavy"
+                    : "light"
+                  : cfg.fixedType;
+              void dispatchSingleTask(cfg.rate, chosenType, epoch);
+              nextDueWallMsRef.current += sampleExponentialGapMs(cfg.rate, cfg.rand);
+              burst += 1;
+            }
+            let guard = 0;
+            while (nextDueWallMsRef.current <= now && guard < 10000) {
+              if (cfg.mode === "sync") cfg.rand();
+              nextDueWallMsRef.current += sampleExponentialGapMs(cfg.rate, cfg.rand);
+              guard += 1;
+            }
+            scheduleNextTick(epoch);
+          }
+        }
+      }
+      void pollNow();
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    return () => {
+      active = false;
+      window.clearInterval(id);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
+  }, [dispatchSingleTask, pollNow, scheduleNextTick, startSyncedFromStatus, stopLoop]);
+
+  const handleToggleSync = () => {
+    const next = !syncWithAdmin;
+    syncWithAdminRef.current = next;
+    setSyncWithAdmin(next);
+    setValidationError(null);
+    if (!next) {
+      if (runningRef.current || armedWaitRef.current) {
+        stopLoop("Switched to Manual mode.");
+      }
+      void pollNow();
+      return;
+    }
+    if (runningRef.current) {
+      stopLoop("Switched to Sync with admin test mode.");
+    }
+    handledSyncTestIdRef.current = null;
+    if (testStatus) {
+      reconcileSyncState(testStatus);
+    } else {
+      void pollNow();
+    }
+  };
+
+  const handleStartManual = () => {
+    if (syncWithAdminRef.current || runningRef.current) return;
     if (!isRateValid) {
       setValidationError(
         `Tasks per second must be between ${MIN_RATE} and ${MAX_RATE}.`
       );
       return;
     }
-
-    setValidationError(null);
-    setDrainNotice(null);
-    setLastError(null);
-    setSent(0);
-    setOk(0);
-    setFailed(0);
-    setLatencySumMs(0);
-    setLastWorker(null);
-    setElapsedMs(0);
-
-    const rate = parsedRate;
-    const selectedType = taskType;
-    const epoch = runEpochRef.current + 1;
-    runEpochRef.current = epoch;
-    runningRef.current = true;
-    startTimeRef.current = Date.now();
-    setRunning(true);
-
-    tickIntervalRef.current = window.setInterval(() => {
-      if (!runningRef.current) return;
-      setElapsedMs(Math.max(0, Date.now() - startTimeRef.current));
-    }, 250);
-
-    const scheduleNext = () => {
-      if (!runningRef.current || runEpochRef.current !== epoch) return;
-      const gapMs = sampleExponentialGapMs(rate);
-      timerRef.current = window.setTimeout(() => {
-        if (!runningRef.current || runEpochRef.current !== epoch) return;
-        scheduleNext();
-        void dispatchSingleTask(rate, selectedType, epoch);
-      }, gapMs);
-    };
-
-    scheduleNext();
+    const now = Date.now();
+    beginRun(
+      {
+        mode: "manual",
+        rate: parsedRate,
+        fixedType: taskType,
+        heavyRatio: taskType === "heavy" ? 1 : 0,
+        rand: Math.random,
+        testId: null,
+      },
+      now,
+      Number.POSITIVE_INFINITY
+    );
   };
 
+  const syncedHasParams =
+    testStatus !== null &&
+    (testStatus.state === "armed" || testStatus.state === "running");
+  const effectiveDisplayRate =
+    syncWithAdmin && syncedHasParams && testStatus.lambda_per_client != null
+      ? Number(testStatus.lambda_per_client)
+      : parsedRate;
   const elapsedSec = elapsedMs / 1000;
   const achievedRate = elapsedSec > 0 ? sent / elapsedSec : 0;
   const avgLatencyMs = ok > 0 ? latencySumMs / ok : 0;
@@ -273,6 +695,21 @@ export const ClientLoadPage: React.FC = () => {
           </span>
         </div>
 
+        {/* Controller Unreachable Indicator */}
+        {controllerUnreachable ? (
+          <div
+            role="alert"
+            data-testid="client-controller-unreachable"
+            className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-sm text-[#B91C1C] flex items-center gap-2.5"
+          >
+            <WifiOff className="w-4 h-4 shrink-0" />
+            <span>
+              <strong>Controller unreachable</strong> — unable to poll{" "}
+              <code className="font-mono">/test/status</code>. Retrying automatically...
+            </span>
+          </div>
+        ) : null}
+
         {/* Benchmark / Test Status Banner */}
         <section className="bg-white border border-[#E5DFD3] rounded-2xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-sm">
@@ -300,25 +737,61 @@ export const ClientLoadPage: React.FC = () => {
 
         {/* Controls Card */}
         <section className="bg-white border border-[#E5DFD3] rounded-2xl p-6 shadow-sm space-y-5">
-          <div className="flex items-center justify-between gap-4 border-b border-[#EFEAE0] pb-4">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#EFEAE0] pb-4">
             <div>
               <h1 className="text-lg font-semibold text-[#1C1917]">
                 Poisson Traffic Controls
               </h1>
               <p className="text-xs text-[#78716C]">
-                Exponential inter-arrival gaps around your selected mean request rate.
+                {syncWithAdmin
+                  ? "Sync mode: auto-starts at start_at using /test/status rate, heavy_ratio, duration, and seed."
+                  : "Manual mode: exponential inter-arrival gaps around your selected mean request rate."}
               </p>
             </div>
-            <span
-              className={`px-2.5 py-1 rounded-full text-xs font-medium border ${
-                running
-                  ? "bg-[#DCFCE7] border-[#BBF7D0] text-[#15803D]"
-                  : "bg-[#F3EFE6] border-[#E5DFD3] text-[#57534E]"
-              }`}
-            >
-              {running ? "Streaming" : "Stopped"}
-            </span>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={syncWithAdmin}
+                aria-label="Sync with admin test"
+                data-testid="client-sync-toggle"
+                onClick={handleToggleSync}
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+                  syncWithAdmin
+                    ? "bg-[#E8F3F5] border-[#0F5C6E] text-[#0F5C6E]"
+                    : "bg-[#FAF7F2] border-[#D6CFC2] text-[#57534E] hover:bg-[#F3EFE6]"
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>Sync with admin test: {syncWithAdmin ? "ON" : "OFF"}</span>
+              </button>
+              <span
+                data-testid="client-stream-badge"
+                className={`px-2.5 py-1 rounded-full text-xs font-medium border ${
+                  running
+                    ? "bg-[#DCFCE7] border-[#BBF7D0] text-[#15803D]"
+                    : armedWait
+                      ? "bg-[#FEF3C7] border-[#FDE68A] text-[#B45309]"
+                      : "bg-[#F3EFE6] border-[#E5DFD3] text-[#57534E]"
+                }`}
+              >
+                {running ? "Streaming" : armedWait ? "Armed" : "Stopped"}
+              </span>
+            </div>
           </div>
+
+          {syncWithAdmin ? (
+            <div
+              data-testid="client-sync-params"
+              className="rounded-xl border border-[#B8DCE3] bg-[#F3FAFB] p-3.5 text-xs font-mono text-[#0F5C6E] flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>
+                {syncedHasParams
+                  ? `Synced test params: λ=${Number(testStatus?.lambda_per_client ?? 3).toFixed(1)} req/s · heavy_ratio=${Number(testStatus?.heavy_ratio ?? 0.3).toFixed(2)} · duration=${Number(testStatus?.duration_s ?? 30)}s · seed=${testStatus?.seed ?? 42}`
+                  : "Waiting for admin test start (auto-arms & starts at start_at; catches up if opened mid-test)."}
+              </span>
+            </div>
+          ) : null}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -335,7 +808,7 @@ export const ClientLoadPage: React.FC = () => {
                 max={MAX_RATE}
                 step={0.5}
                 value={rateInput}
-                disabled={running}
+                disabled={syncWithAdmin || running}
                 onChange={(e) => {
                   setRateInput(e.target.value);
                   setValidationError(null);
@@ -354,7 +827,7 @@ export const ClientLoadPage: React.FC = () => {
               <select
                 id="client-task-type-select"
                 value={taskType}
-                disabled={running}
+                disabled={syncWithAdmin || running}
                 onChange={(e) =>
                   setTaskType(e.target.value === "heavy" ? "heavy" : "light")
                 }
@@ -376,8 +849,8 @@ export const ClientLoadPage: React.FC = () => {
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <button
               type="button"
-              onClick={handleStart}
-              disabled={running}
+              onClick={handleStartManual}
+              disabled={syncWithAdmin || running}
               className="inline-flex items-center gap-2 rounded-xl bg-[#0F5C6E] px-5 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-[#0B4A59] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
             >
               <Play className="w-4 h-4" />
@@ -385,8 +858,8 @@ export const ClientLoadPage: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={stopLoop}
-              disabled={!running}
+              onClick={() => stopLoop("Stopped manually.")}
+              disabled={!running && !armedWait}
               className="inline-flex items-center gap-2 rounded-xl bg-[#B91C1C] px-5 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-[#991B1B] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
               <Square className="w-4 h-4" />
@@ -424,7 +897,11 @@ export const ClientLoadPage: React.FC = () => {
               Live Client Metrics
             </h2>
             <span className="text-xs font-mono text-[#78716C]">
-              Declared: {isRateValid ? parsedRate.toFixed(1) : "—"} req/s · Type: {taskType}
+              {syncWithAdmin
+                ? syncedHasParams
+                  ? `Synced: ${effectiveDisplayRate.toFixed(1)} req/s · heavy_ratio=${Number(testStatus?.heavy_ratio ?? 0.3).toFixed(2)}`
+                  : "Sync mode: awaiting /test/status"
+                : `Declared: ${isRateValid ? parsedRate.toFixed(1) : "—"} req/s · Type: ${taskType}`}
             </span>
           </div>
 

@@ -89,6 +89,12 @@ TEST_SUMMARY_COLUMNS: list[str] = [
     "worker3_busy_ms",
     "busy_time_stddev",
     "clients_seen",
+    "ok_count",
+    "rejected_503_count",
+    "other_failed_count",
+    "rejection_rate_pct",
+    "goodput_rps",
+    "milp_fallback_count",
 ]
 
 
@@ -351,6 +357,7 @@ def write_test_summary(
     heavy_ratio: float,
     log_path: Path = TEST_LOG_PATH,
     summary_path: Path = TEST_SUMMARY_PATH,
+    milp_fallback_count: int | None = None,
 ) -> dict[str, Any]:
     """Read test_log.csv for test_id, compute performance metrics, and append to test_summary.csv."""
     csv_logger.flush()
@@ -365,14 +372,25 @@ def write_test_summary(
                         matching_rows.append(row)
 
     total_requests = len(matching_rows)
-    failed_count = sum(1 for r in matching_rows if r.get("status") != "ok")
+    ok_rows = [r for r in matching_rows if r.get("status") == "ok"]
+    ok_count = len(ok_rows)
+    rejected_503_count = sum(1 for r in matching_rows if r.get("status") == "rejected_503")
+    other_failed_count = sum(
+        1 for r in matching_rows if r.get("status") not in ("ok", "rejected_503")
+    )
+    failed_count = rejected_503_count + other_failed_count
+    rejection_rate_pct = (
+        round((rejected_503_count / total_requests) * 100.0, 2) if total_requests > 0 else 0.0
+    )
 
+    dur = float(duration_s) if float(duration_s) > 0.0 else 1.0
     if total_requests > 0:
-        total_ms_list = [_safe_float(r["total_ms"]) for r in matching_rows if r.get("total_ms")]
-        queue_ms_list = [_safe_float(r["queue_ms"]) for r in matching_rows if r.get("queue_ms")]
+        # Latency metrics are computed over successful ("ok") rows only so fast 503 rejections do not flatter latency.
+        total_ms_list = [_safe_float(r["total_ms"]) for r in ok_rows if r.get("total_ms")]
+        queue_ms_list = [_safe_float(r["queue_ms"]) for r in ok_rows if r.get("queue_ms")]
 
         avg_ms = round(statistics.mean(total_ms_list), 2) if total_ms_list else 0.0
-        sorted_totals = sorted(total_ms_list) if total_ms_list else [0.0]
+        sorted_totals = sorted(total_ms_list) if total_ms_list else []
 
         # Calculate p50 and p95
         def _percentile(data: list[float], p: float) -> float:
@@ -386,8 +404,8 @@ def write_test_summary(
         max_ms = round(max(total_ms_list), 2) if total_ms_list else 0.0
         max_queue_ms = round(max(queue_ms_list), 2) if queue_ms_list else 0.0
 
-        dur = float(duration_s) if float(duration_s) > 0.0 else 1.0
         throughput_rps = round(total_requests / dur, 2)
+        goodput_rps = round(ok_count / dur, 2)
 
         # Worker busy times: sum of exec_ms per worker (only ok tasks)
         w1_busy = sum(
@@ -410,12 +428,23 @@ def write_test_summary(
         # Standard deviation of worker busy times (population std dev)
         busy_stddev = round(statistics.pstdev(busy_list), 2)
     else:
-        avg_ms = p50_ms = p95_ms = max_ms = max_queue_ms = throughput_rps = 0.0
+        avg_ms = p50_ms = p95_ms = max_ms = max_queue_ms = throughput_rps = goodput_rps = 0.0
         w1_busy = w2_busy = w3_busy = busy_stddev = 0.0
 
     clients_seen = len(
         {str(r.get("client_id", "")).strip() for r in matching_rows if str(r.get("client_id", "")).strip()}
     )
+
+    if milp_fallback_count is None:
+        normalized_mode = str(mode).lower().strip()
+        if normalized_mode in ("milp", "ortools_milp"):
+            from app.schedulers.ortools_milp import get_fallback_call_count
+
+            resolved_fb_count = get_fallback_call_count()
+        else:
+            resolved_fb_count = 0
+    else:
+        resolved_fb_count = int(milp_fallback_count)
 
     summary_row = {
         "test_id": test_id,
@@ -437,6 +466,12 @@ def write_test_summary(
         "worker3_busy_ms": round(w3_busy, 2),
         "busy_time_stddev": busy_stddev,
         "clients_seen": clients_seen,
+        "ok_count": ok_count,
+        "rejected_503_count": rejected_503_count,
+        "other_failed_count": other_failed_count,
+        "rejection_rate_pct": rejection_rate_pct,
+        "goodput_rps": goodput_rps,
+        "milp_fallback_count": resolved_fb_count,
     }
 
     # Append to data/test_summary.csv under lock (migrating legacy 18-col headers if present)

@@ -50,6 +50,9 @@ class ClusterStateService:
         if telemetry.worker_id in self._killed_workers:
             return False
 
+        # Stamp controller receive time so in-flight comparisons are immune to worker VM clock skew.
+        self._in_flight.record_heartbeat(telemetry.worker_id)
+
         if telemetry.active_task_count > 0:
             self._in_flight.release_worker(telemetry.worker_id)
 

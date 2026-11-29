@@ -6,12 +6,24 @@ plus payload size check, displaying results and internally measured exec_ms.
 
 from __future__ import annotations
 
-import httpx
 import json
+import sys
+from pathlib import Path
+
+import httpx
+
+
+def _resolve_worker_url() -> str:
+    backend_dir = Path(__file__).resolve().parent.parent / "backend"
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+    from app.core.config import ClientSettings
+
+    return ClientSettings().resolved_worker_url()
 
 
 def run_checks() -> None:
-    worker_url = "http://127.0.0.1:8001"
+    worker_url = _resolve_worker_url()
     print(f"Connecting to Worker Executor at {worker_url}...\n")
 
     with httpx.Client(base_url=worker_url, timeout=30.0) as client:

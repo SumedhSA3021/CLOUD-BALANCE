@@ -331,7 +331,12 @@ async def execute_task_contract(
             if assignments is None:
                 assignments = cast(Any, milp_res)[0]
             assigned_worker = assignments.get(task.task_id, workers_cache[0].worker_id)
-            worker_inflight_at_dispatch = in_flight.increment(assigned_worker)
+            worker_inflight_at_dispatch = in_flight.increment(
+                assigned_worker,
+                task_id=task.task_id,
+                cpu_demand_pct=task.cpu_demand_pct,
+                mem_demand_mb=task.mem_demand_mb,
+            )
             live_dispatch_tracker.record_dispatch(assigned_worker)
             res_meta = getattr(milp_res, "meta", None)
             solver_latency_ms = float(getattr(res_meta, "solver_latency_ms", 0.0))
@@ -385,7 +390,11 @@ async def execute_task_contract(
                 active_list = await cluster_state.get_active_workers()
                 worker_snap = next((w for w in active_list if w.worker_id == assigned_worker), None)
         worker_cpu_pct_at_dispatch = worker_snap.cpu_percent if worker_snap else 10.0
-        if test_id != "none" and test_manager.state == TestState.RUNNING:
+        if (
+            test_id != "none"
+            and test_manager.state in (TestState.RUNNING, TestState.DRAINING)
+            and not test_manager.is_test_sealed(test_id)
+        ):
             test_manager.register_inflight_task(
                 task_id,
                 {
@@ -565,14 +574,30 @@ async def execute_task_contract(
                         else:
                             fallback_w = min(
                                 remaining,
-                                key=lambda w: (w.cpu_percent + in_flight.get_count(w.worker_id) * 15.0, w.worker_id),
+                                key=lambda w: (
+                                    w.cpu_percent
+                                    + in_flight.get_unreflected_load(
+                                        w.worker_id,
+                                        active_task_count=getattr(w, "active_task_count", 0),
+                                        queue_length=getattr(w, "queue_length", 0),
+                                        default_cpu_pct=task.cpu_demand_pct,
+                                        default_mem_mb=task.mem_demand_mb,
+                                        heartbeat_timestamp=getattr(w, "timestamp", None),
+                                    )[0],
+                                    w.worker_id,
+                                ),
                             )
                         failover = True
-                        in_flight.decrement(assigned_worker)
+                        in_flight.decrement(assigned_worker, task_id=task.task_id)
                         await redis_client.decr(f"inflight:{assigned_worker}")
                         await redis_client.decr(f"cluster:inflight:{assigned_worker}")
                         assigned_worker = fallback_w.worker_id
-                        worker_inflight_at_dispatch = in_flight.increment(assigned_worker)
+                        worker_inflight_at_dispatch = in_flight.increment(
+                            assigned_worker,
+                            task_id=task.task_id,
+                            cpu_demand_pct=task.cpu_demand_pct,
+                            mem_demand_mb=task.mem_demand_mb,
+                        )
                         await redis_client.incr(f"inflight:{assigned_worker}")
                         await redis_client.incr(f"cluster:inflight:{assigned_worker}")
                         live_dispatch_tracker.record_dispatch(assigned_worker)
@@ -611,7 +636,7 @@ async def execute_task_contract(
                 worker_status = "error"
                 result = {"error": str(exc)}
     finally:
-        in_flight.decrement(assigned_worker)
+        in_flight.decrement(assigned_worker, task_id=task.task_id)
         await redis_client.decr(f"inflight:{assigned_worker}")
         await redis_client.decr(f"cluster:inflight:{assigned_worker}")
 
@@ -628,8 +653,10 @@ async def execute_task_contract(
 
     total_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
 
-    # 5. Log to CSV (skip if draining deadline already recorded status='timeout' for this leftover)
-    should_log = (test_id == "none") or test_manager.complete_inflight_task(task_id)
+    # 5. Log to CSV (skip if draining timed out this task or test_id is already sealed)
+    should_log = (test_id == "none") or test_manager.complete_inflight_task(
+        task_id, test_id=test_id
+    )
     if should_log:
         log_task_record(
             test_id=test_id,

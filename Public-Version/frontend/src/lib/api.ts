@@ -115,6 +115,7 @@ export interface TestStatusResponse {
   sent?: number | null;
   ok?: number | null;
   failed?: number | null;
+  server_time?: number | null;
 }
 
 export interface TestSummaryRow {
@@ -137,6 +138,11 @@ export interface TestSummaryRow {
   worker3_busy_ms: string;
   busy_time_stddev: string;
   clients_seen?: string;
+  ok_count?: string;
+  rejected_503_count?: string;
+  other_failed_count?: string;
+  rejection_rate_pct?: string;
+  goodput_rps?: string;
 }
 
 export async function submitContractTask(
@@ -148,8 +154,34 @@ export async function submitContractTask(
   });
 }
 
-export async function fetchTestStatus(): Promise<TestStatusResponse> {
+export async function fetchTestStatus(
+  clientId?: string,
+  syncReady?: boolean
+): Promise<TestStatusResponse> {
+  if (clientId) {
+    const params = new URLSearchParams({
+      client_id: clientId,
+      sync: syncReady ? "1" : "0",
+    });
+    return requestJson<TestStatusResponse>(`/test/status?${params.toString()}`);
+  }
   return requestJson<TestStatusResponse>("/test/status");
+}
+
+export interface RegisteredClientsResponse {
+  count: number;
+  clients: string[];
+  window_sec: number;
+}
+
+export async function fetchRegisteredClients(
+  token: string
+): Promise<RegisteredClientsResponse> {
+  return requestJson<RegisteredClientsResponse>("/admin/test/clients", {
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
 }
 
 export async function startAdminTest(
@@ -161,6 +193,7 @@ export async function startAdminTest(
     heavy_ratio: number;
     seed: number;
     load_source?: string;
+    arming_delay_sec?: number;
   }
 ): Promise<TestStatusResponse> {
   return requestJson<TestStatusResponse>("/admin/test/start", {
@@ -196,9 +229,11 @@ export async function fetchStatsSummary(
 
 export async function downloadStatsFile(
   token: string,
-  file: "summary" | "log" = "summary"
+  file: "summary" | "log" = "summary",
+  excludeNone = false
 ): Promise<void> {
-  const res = await fetch(`${API_BASE}/admin/stats/download?file=${file}`, {
+  const extra = file === "log" && excludeNone ? "&exclude_none=true" : "";
+  const res = await fetch(`${API_BASE}/admin/stats/download?file=${file}${extra}`, {
     headers: {
       Authorization: `Bearer ${token}`,
     },

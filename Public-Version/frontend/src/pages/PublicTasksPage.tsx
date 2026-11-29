@@ -150,7 +150,7 @@ export const PublicTasksPage: React.FC = () => {
                   Cloud<span className="text-[#0F5C6E]">Balance</span>
                 </span>
                 <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-[#F3EFE6] text-[#57534E] border border-[#E5DFD3]">
-                  Client Portal
+                  Task Portal
                 </span>
               </div>
               <p className="text-xs text-[#78716C] hidden sm:block">

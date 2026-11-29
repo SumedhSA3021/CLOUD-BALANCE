@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
@@ -29,6 +30,20 @@ _WORKER_PROFILES = (
     ("4096.0", "18.0", "820.0"),
     ("8192.0", "9.0", "1024.0"),
 )
+_EQUAL_WORKER_PROFILE = ("4096.0", "10.0", "512.0")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse local cluster runner CLI arguments with CB_LOCAL_EQUAL_WORKERS env fallback."""
+    parser = argparse.ArgumentParser(description="CloudBalance Unified Local Cluster Runner")
+    env_equal = os.getenv("CB_LOCAL_EQUAL_WORKERS", "").strip().lower() in ("1", "true", "yes")
+    parser.add_argument(
+        "--equal-workers",
+        action="store_true",
+        default=env_equal,
+        help="Assign identical idle CPU/memory profiles to all 3 local workers (or set CB_LOCAL_EQUAL_WORKERS=true).",
+    )
+    return parser.parse_args(argv)
 
 
 def _build_worker_configs(
@@ -36,11 +51,15 @@ def _build_worker_configs(
     controller_url: str,
     worker_secret: str,
     telemetry_interval: float,
+    equal_workers: bool = False,
 ) -> list[dict[str, str]]:
     """Construct worker process environment dicts from parsed WORKER_URLS."""
     configs: list[dict[str, str]] = []
     for idx, ep in enumerate(endpoints):
-        total_mem, base_cpu, base_mem = _WORKER_PROFILES[idx % len(_WORKER_PROFILES)]
+        if equal_workers:
+            total_mem, base_cpu, base_mem = _EQUAL_WORKER_PROFILE
+        else:
+            total_mem, base_cpu, base_mem = _WORKER_PROFILES[idx % len(_WORKER_PROFILES)]
         bind_host = DEFAULT_LOCAL_HOST if ep.host in ("localhost", "127.0.0.1", "0.0.0.0") else ep.host
         configs.append(
             {
@@ -83,7 +102,8 @@ def free_ports(ports: tuple[int, ...]) -> None:
         print(f"[!] Port pre-check note: {e}")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     try:
         cfg = Settings()
     except ValidationError as exc:
@@ -107,6 +127,7 @@ def main() -> int:
         controller_url,
         worker_secret,
         telemetry_interval=worker_defaults.worker_telemetry_interval,
+        equal_workers=bool(args.equal_workers),
     )
 
     # 0. Automatically free any orphaned listeners before binding

@@ -165,7 +165,7 @@ async def test_c1_task_endpoint_and_c3_csv_logging(app_client: httpx.AsyncClient
         reader = csv.DictReader(f)
         assert reader.fieldnames == TEST_LOG_COLUMNS
         assert reader.fieldnames is not None and len(reader.fieldnames) == 22
-        assert len(TEST_SUMMARY_COLUMNS) == 19
+        assert len(TEST_SUMMARY_COLUMNS) == 25
         rows = list(reader)
         assert len(rows) >= 1
 
@@ -460,11 +460,24 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
 
     end_test()
 
-    # Explicit CSV column counts & schema tails
+    # Explicit CSV column counts & schema tails (first 19 columns unchanged, 6 breakdown/fallback cols appended)
     assert len(TEST_LOG_COLUMNS) == 22
     assert TEST_LOG_COLUMNS[-2:] == ["client_rate", "client_task_type"]
-    assert len(TEST_SUMMARY_COLUMNS) == 19
-    assert TEST_SUMMARY_COLUMNS[-1] == "clients_seen"
+    assert len(TEST_SUMMARY_COLUMNS) == 25
+    assert TEST_SUMMARY_COLUMNS[:19] == [
+        "test_id", "mode", "seed", "duration_s", "lambda_per_client", "heavy_ratio",
+        "requests", "failed", "avg_ms", "p50_ms", "p95_ms", "max_ms", "max_queue_ms",
+        "throughput_rps", "worker1_busy_ms", "worker2_busy_ms", "worker3_busy_ms",
+        "busy_time_stddev", "clients_seen",
+    ]
+    assert TEST_SUMMARY_COLUMNS[19:] == [
+        "ok_count",
+        "rejected_503_count",
+        "other_failed_count",
+        "rejection_rate_pct",
+        "goodput_rps",
+        "milp_fallback_count",
+    ]
 
     # Fast mock worker transport so we can exercise full POST /tasks pipeline deterministically
     class FastWorkerTransport(httpx.AsyncBaseTransport):
@@ -657,7 +670,7 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
     with open(sum_out, encoding="utf-8") as f:
         s_reader = csv.DictReader(f)
         assert s_reader.fieldnames == TEST_SUMMARY_COLUMNS
-        assert len(s_reader.fieldnames) == 19
+        assert len(s_reader.fieldnames) == 25
         s_rows = list(s_reader)
     assert len(s_rows) == 1
     assert s_rows[0]["clients_seen"] == "3"
@@ -706,11 +719,14 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
 
     with open(mig_sum, encoding="utf-8") as f:
         ms_reader = csv.DictReader(f)
-        assert len(ms_reader.fieldnames or []) == 19
+        assert len(ms_reader.fieldnames or []) == 25
         ms_rows = list(ms_reader)
     assert len(ms_rows) == 2
     assert ms_rows[0]["test_id"] == "legacy-sum-0" and ms_rows[0]["clients_seen"] == ""
+    assert ms_rows[0]["ok_count"] == "" and ms_rows[0]["goodput_rps"] == "" and ms_rows[0]["milp_fallback_count"] == ""
     assert ms_rows[1]["test_id"] == "legacy-tid" and ms_rows[1]["clients_seen"] == "3"
+    assert ms_rows[1]["ok_count"] == "3" and ms_rows[1]["rejected_503_count"] == "0"
+    assert ms_rows[1]["milp_fallback_count"] == "0"
 
 
 @pytest.mark.asyncio
@@ -829,3 +845,321 @@ async def test_start_test_defaults_external_and_explicit_simulator_spawns_sim_cl
         await test_manager.stop()
         end_test()
         await worker_http.aclose()
+
+
+def test_batch2_summary_ok_only_metrics_and_breakdown(tmp_path: Path) -> None:
+    """Batch 2: ok-only latencies/queue, status breakdown columns, and zero-ok edge case."""
+    from app.core.logger import CSVTaskLogger
+
+    log_path = tmp_path / "test_log.csv"
+    summary_path = tmp_path / "test_summary.csv"
+    tmp_logger = CSVTaskLogger(log_path=log_path)
+
+    def _row(task_id: str, total_ms: float, queue_ms: float, exec_ms: float, status: str) -> dict[str, object]:
+        return {
+            "test_id": "tid-b2-ok",
+            "mode": "milp",
+            "seed": 7,
+            "duration_s": 10,
+            "lambda_per_client": 2.0,
+            "heavy_ratio": 0.3,
+            "client_id": "c1",
+            "task_id": task_id,
+            "task_type": "LIGHT",
+            "sent_at": "2026-11-28T00:00:00Z",
+            "scheduler_used": "ortools_milp",
+            "dispatch_seq": 1,
+            "assigned_worker": "worker-1",
+            "worker_inflight_at_dispatch": 0,
+            "worker_cpu_pct_at_dispatch": 10.0,
+            "queue_ms": queue_ms,
+            "exec_ms": exec_ms,
+            "total_ms": total_ms,
+            "status": status,
+            "failover": False,
+            "client_rate": 2.0,
+            "client_task_type": "LIGHT",
+        }
+
+    try:
+        # 3 ok rows + 2 fast 503 rows with huge queue_ms + 1 timeout row
+        tmp_logger.log_task(_row("ok-1", 100.0, 10.0, 90.0, "ok"))
+        tmp_logger.log_task(_row("ok-2", 200.0, 20.0, 180.0, "ok"))
+        tmp_logger.log_task(_row("ok-3", 300.0, 30.0, 270.0, "ok"))
+        tmp_logger.log_task(_row("rej-1", 1.0, 999.0, 500.0, "rejected_503"))
+        tmp_logger.log_task(_row("rej-2", 1.0, 999.0, 500.0, "rejected_503"))
+        tmp_logger.log_task(_row("to-1", 5000.0, 888.0, 1000.0, "timeout"))
+        tmp_logger.flush()
+
+        summary = write_test_summary(
+            test_id="tid-b2-ok",
+            mode="milp",
+            seed=7,
+            duration_s=10.0,
+            lambda_per_client=2.0,
+            heavy_ratio=0.3,
+            log_path=log_path,
+            summary_path=summary_path,
+        )
+        assert summary["requests"] == 6
+        assert summary["ok_count"] == 3
+        assert summary["rejected_503_count"] == 2
+        assert summary["other_failed_count"] == 1
+        assert summary["failed"] == 3
+        assert summary["rejection_rate_pct"] == 33.33
+        assert summary["throughput_rps"] == 0.6
+        assert summary["goodput_rps"] == 0.3
+        # Percentiles and queue max ignore fast 503 and slow timeout rows
+        assert summary["avg_ms"] == 200.0
+        assert summary["p50_ms"] == 200.0
+        assert summary["p95_ms"] == 300.0
+        assert summary["max_ms"] == 300.0
+        assert summary["max_queue_ms"] == 30.0
+
+        with open(summary_path, encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            assert reader.fieldnames == TEST_SUMMARY_COLUMNS
+            assert len(reader.fieldnames or []) == 25
+
+        # Zero-ok edge case: no division errors, all ok-only latencies 0.0
+        for idx in (1, 2):
+            row = _row(f"z-{idx}", 2.0, 250.0, 10.0, "rejected_503")
+            row["test_id"] = "tid-b2-zero"
+            tmp_logger.log_task(row)
+        tmp_logger.flush()
+
+        zero_summary = write_test_summary(
+            test_id="tid-b2-zero",
+            mode="round_robin",
+            seed=7,
+            duration_s=10.0,
+            lambda_per_client=2.0,
+            heavy_ratio=0.3,
+            log_path=log_path,
+            summary_path=summary_path,
+        )
+        assert zero_summary["ok_count"] == 0
+        assert zero_summary["rejected_503_count"] == 2
+        assert zero_summary["other_failed_count"] == 0
+        assert zero_summary["failed"] == 2
+        assert zero_summary["goodput_rps"] == 0.0
+        assert zero_summary["rejection_rate_pct"] == 100.0
+        assert zero_summary["avg_ms"] == 0.0
+        assert zero_summary["p50_ms"] == 0.0
+        assert zero_summary["p95_ms"] == 0.0
+        assert zero_summary["max_ms"] == 0.0
+        assert zero_summary["max_queue_ms"] == 0.0
+    finally:
+        tmp_logger.close()
+
+
+@pytest.mark.asyncio
+async def test_batch2_manual_stop_seals_late_rows_and_exclude_none_download() -> None:
+    """Batch 2: POST /admin/test/stop drains/seals test_id and ?exclude_none=true filters log."""
+    import asyncio
+
+    from app.api.admin import test_manager
+    from app.core.config import Settings
+    from app.core.logger import TEST_SUMMARY_PATH
+    from app.models.schemas import Telemetry
+
+    slow_gate = asyncio.Event()
+
+    class GatedWorkerTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            body = request.content.decode("utf-8", errors="ignore")
+            if "slow-stop-client" in body:
+                await asyncio.wait_for(slow_gate.wait(), timeout=2.0)
+            return httpx.Response(
+                200,
+                json={
+                    "task_id": "t-b2",
+                    "worker_id": "worker-1",
+                    "status": "COMPLETED",
+                    "queue_ms": 1.0,
+                    "execution_ms": 5.0,
+                    "result": {"cgpa": 9.1},
+                },
+            )
+
+    worker_http = httpx.AsyncClient(transport=GatedWorkerTransport())
+    app = create_app(
+        settings=Settings(local_mode=True, seed_demo_workers=False),
+        worker_http_client=worker_http,
+    )
+    await app.state.cluster_state.update_telemetry(
+        Telemetry(
+            worker_id="worker-1",
+            ip_address="127.0.0.1",
+            port=8001,
+            cpu_percent=15.0,
+            memory_total_mb=4096.0,
+            memory_used_mb=512.0,
+            memory_percent=12.5,
+            load_avg_1m=0.1,
+            active_task_count=0,
+        )
+    )
+
+    orig_arm = test_manager.arming_delay_sec
+    orig_drain = test_manager.drain_timeout_sec
+    test_manager.arming_delay_sec = 0.05
+    test_manager.drain_timeout_sec = 0.15
+
+    headers = _admin_headers()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://controller-b2"
+        ) as client:
+            start_resp = await client.post(
+                "/admin/test/start",
+                headers=headers,
+                json={"mode": "round_robin", "duration_s": 10, "seed": 19},
+            )
+            assert start_resp.status_code == 200
+            tid = start_resp.json()["test_id"]
+
+            for _ in range(30):
+                if (await client.get("/test/status")).json()["state"] == "running":
+                    break
+                await asyncio.sleep(0.02)
+            assert (await client.get("/test/status")).json()["state"] == "running"
+
+            ok_resp = await client.post(
+                "/tasks",
+                json={
+                    "task_type": "light",
+                    "client_id": "fast-stop-client",
+                    "payload": {"courses": [{"name": "C1", "credits": 4.0, "grade": 9.0}]},
+                },
+            )
+            assert ok_resp.status_code == 200
+            assert ok_resp.json()["result"].get("cgpa") == 9.1
+
+            slow_future = asyncio.create_task(
+                client.post(
+                    "/tasks",
+                    json={
+                        "task_type": "light",
+                        "client_id": "slow-stop-client",
+                        "payload": {
+                            "marker": "slow-stop-client",
+                            "courses": [{"name": "C1", "credits": 4.0, "grade": 8.5}],
+                        },
+                    },
+                )
+            )
+            await asyncio.sleep(0.05)
+
+            stop_resp = await client.post("/admin/test/stop", headers=headers)
+            assert stop_resp.status_code == 200
+            assert (await client.get("/test/status")).json()["state"] == "idle"
+            assert test_manager.is_test_sealed(tid) is True
+
+            # Release late task AFTER manual stop finalized and sealed the test
+            slow_gate.set()
+            late_resp = await slow_future
+            assert late_resp.status_code == 200
+            assert late_resp.json()["result"].get("cgpa") == 9.1
+
+            csv_logger.flush()
+            with open(TEST_LOG_PATH, encoding="utf-8") as f:
+                tid_rows = [r for r in csv.DictReader(f) if r.get("test_id") == tid]
+            assert len(tid_rows) == 2
+            assert {r["client_id"]: r["status"] for r in tid_rows} == {
+                "fast-stop-client": "ok",
+                "slow-stop-client": "timeout",
+            }
+
+            with open(TEST_SUMMARY_PATH, encoding="utf-8") as f:
+                sum_rows = [r for r in csv.DictReader(f) if r.get("test_id") == tid]
+            assert len(sum_rows) == 1
+            assert int(sum_rows[0]["requests"]) == len(tid_rows) == 2
+            assert int(sum_rows[0]["ok_count"]) == 1
+            assert int(sum_rows[0]["other_failed_count"]) == 1
+
+            # Unattributed task while idle logs test_id='none'; verify ?exclude_none=true
+            idle_resp = await client.post(
+                "/tasks",
+                json={
+                    "task_type": "light",
+                    "client_id": "unattributed-b2-client",
+                    "payload": {"courses": [{"name": "C1", "credits": 4.0, "grade": 8.0}]},
+                },
+            )
+            assert idle_resp.status_code == 200
+            csv_logger.flush()
+
+            dl_all = await client.get("/admin/stats/download?file=log", headers=headers)
+            assert dl_all.status_code == 200
+            all_rows = list(csv.DictReader(dl_all.text.splitlines()))
+            assert any(
+                r.get("test_id") == "none" and r.get("client_id") == "unattributed-b2-client"
+                for r in all_rows
+            )
+
+            dl_filtered = await client.get(
+                "/admin/stats/download?file=log&exclude_none=true", headers=headers
+            )
+            assert dl_filtered.status_code == 200
+            filtered_rows = list(csv.DictReader(dl_filtered.text.splitlines()))
+            assert all(r.get("test_id") != "none" for r in filtered_rows)
+            assert any(r.get("test_id") == tid for r in filtered_rows)
+    finally:
+        slow_gate.set()
+        test_manager.arming_delay_sec = orig_arm
+        test_manager.drain_timeout_sec = orig_drain
+        await test_manager.stop()
+        end_test()
+        await worker_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_batch3_server_time_and_load_client_accepts_armed_or_running(
+    app_client: httpx.AsyncClient,
+) -> None:
+    """Batch 3: GET /test/status includes server_time; load_client accepts 'armed' and 'running'."""
+    import time
+
+    from scripts.load_client import wait_for_armed_state
+
+    before = time.time()
+    resp = await app_client.get("/test/status")
+    after = time.time()
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert isinstance(payload.get("server_time"), float)
+    assert before - 1.0 <= payload["server_time"] <= after + 1.0
+
+    states_seq = iter(
+        [
+            {"state": "idle", "test_id": None},
+            {"state": "draining", "test_id": "t-old"},
+            {"state": "running", "test_id": "t-run"},
+        ]
+    )
+
+    class SeqTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/test/status"
+            return httpx.Response(200, json=next(states_seq))
+
+    async with httpx.AsyncClient(transport=SeqTransport()) as mock_client:
+        res_running = await wait_for_armed_state(
+            mock_client, "http://controller-test", "c1", poll_interval=0.001
+        )
+        assert res_running["state"] == "running"
+        assert res_running["test_id"] == "t-run"
+
+    armed_seq = iter([{"state": "armed", "test_id": "t-arm"}])
+
+    class ArmedTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=next(armed_seq))
+
+    async with httpx.AsyncClient(transport=ArmedTransport()) as armed_client:
+        res_armed = await wait_for_armed_state(
+            armed_client, "http://controller-test", "c2", poll_interval=0.001
+        )
+        assert res_armed["state"] == "armed"
+        assert res_armed["test_id"] == "t-arm"

@@ -166,6 +166,8 @@ class Telemetry(BaseModel):
     load_avg_1m: float = Field(..., ge=0.0)
     active_task_count: int = Field(..., ge=0)
     queue_length: int = Field(default=0, ge=0)
+    concurrency_limit: int | None = Field(default=None, ge=1)
+    queue_capacity: int | None = Field(default=None, ge=0)
 
     @field_validator("memory_used_mb")
     @classmethod
@@ -191,6 +193,8 @@ class WorkerSnapshotItem(BaseModel):
     in_flight_cpu_pct: float = 0.0
     in_flight_mem_mb: float = 0.0
     queue_length: int = 0
+    concurrency_limit: int | None = None
+    queue_capacity: int | None = None
 
     @classmethod
     def from_telemetry(
@@ -227,6 +231,8 @@ class WorkerSnapshotItem(BaseModel):
             in_flight_cpu_pct=round(in_flight_cpu_pct, 2),
             in_flight_mem_mb=round(in_flight_mem_mb, 2),
             queue_length=q_len,
+            concurrency_limit=telemetry.concurrency_limit,
+            queue_capacity=telemetry.queue_capacity,
         )
 
 

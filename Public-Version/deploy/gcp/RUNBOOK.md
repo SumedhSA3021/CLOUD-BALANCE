@@ -1,0 +1,334 @@
+# CloudBalance GCP Operations Runbook
+
+> Step-by-step operational procedures for deploying `cb-deploy-v4.zip`, verifying services and telemetry, running unbiased ABBA benchmarks, downloading evidence CSVs/JSONs, and cleaning up temporary GCP networking resources.
+
+---
+
+## 1. Environment & Topology Reference
+
+| Item | Value / Path |
+|------|--------------|
+| **GCP Project** | `project-c9b99b92-0b26-44df-a3b` |
+| **GCP Zone** | `asia-south1-a` |
+| **Instances** | `cb-controller`, `cb-worker-1`, `cb-worker-2`, `cb-worker-3` |
+| **App Directory** | `~/cloudbalance` |
+| **Env Files** | `/etc/cloudbalance/controller.env`, `/etc/cloudbalance/worker.env` |
+| **Persistent Data Dir** | `/var/lib/cloudbalance/data/` (`test_summary.csv`, `test_log.csv`) |
+| **Controller Systemd Unit** | `cloudbalance-controller.service` |
+| **Worker Systemd Units** | `cloudbalance-worker-executor.service`, `cloudbalance-worker-agent.service` |
+| **Reverse Proxy** | `nginx` (proxies `/`, `/client`, `/tasks`, `/test/`, `/admin/`, `/api/v1/`, `/ws` to `127.0.0.1:8000`) |
+
+> [!CAUTION]
+> Never store or echo raw `ADMIN_TOKEN` or `WORKER_SECRET` values in shell history, CI logs, or documentation. Read tokens directly from `/etc/cloudbalance/*.env` or untracked environment exports.
+
+---
+
+## 2. Pre-Deploy Parity Check & Backup Existing VM Data
+
+Run locally before building/uploading any release bundle:
+
+```bash
+python scripts/check_tree_parity.py
+python scripts/build_deploy_zip.py cb-deploy-v4.zip
+```
+
+Before extracting `cb-deploy-v4.zip` on `cb-controller`, back up existing CSVs and runtime env/code on all 4 VMs (preserving historical `test_summary.csv` and `test_log.csv`):
+
+```bash
+PROJECT="project-c9b99b92-0b26-44df-a3b"
+ZONE="asia-south1-a"
+
+# 1) Pull existing GCP CSV evidence locally before any deploy or reset
+mkdir -p ./gcp-backup-csv
+for f in test_summary.csv test_log.csv; do
+  gcloud compute scp --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" \
+    "cb-controller:/var/lib/cloudbalance/data/$f" "./gcp-backup-csv/$f"
+done
+
+# 2) Snapshot ~/cloudbalance and /var/lib/cloudbalance/data on controller & workers
+for vm in cb-controller cb-worker-1 cb-worker-2 cb-worker-3; do
+  gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" "$vm" --command='
+    set -euo pipefail
+    ts=$(date -u +%Y%m%dT%H%M%SZ)
+    mkdir -p ~/backups/"$ts"
+    if [ -d ~/cloudbalance ]; then
+      tar -czf ~/backups/"$ts"/app.tar.gz -C ~ cloudbalance
+    fi
+    if [ -d /var/lib/cloudbalance/data ]; then
+      sudo tar -czf ~/backups/"$ts"/data.tar.gz -C /var/lib/cloudbalance data
+    fi
+    ls -lh ~/backups/"$ts"
+  '
+done
+```
+
+---
+
+## 3. Upload & Unpack `cb-deploy-v4.zip`
+
+Upload `cb-deploy-v4.zip` via IAP tunnel to all 4 VMs and extract cleanly into `~/cloudbalance` (without overwriting `/etc/cloudbalance/*.env` or `/var/lib/cloudbalance/data/`):
+
+```bash
+PROJECT="project-c9b99b92-0b26-44df-a3b"
+ZONE="asia-south1-a"
+
+for vm in cb-controller cb-worker-1 cb-worker-2 cb-worker-3; do
+  gcloud compute scp --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" \
+    cb-deploy-v4.zip "$vm:~/cb-deploy-v4.zip"
+
+  gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" "$vm" --command='
+    set -euo pipefail
+    mkdir -p ~/cloudbalance
+    rm -rf ~/cloudbalance/frontend/dist ~/cloudbalance/backend ~/cloudbalance/worker ~/cloudbalance/scripts ~/cloudbalance/deploy
+    unzip -q -o ~/cb-deploy-v4.zip -d ~/cloudbalance
+    rm -f ~/cb-deploy-v4.zip
+  '
+done
+```
+
+If Python dependencies changed, install cleanly inside the VM virtualenv before restarting services:
+
+```bash
+# On cb-controller:
+~/cloudbalance/venv/bin/pip install -r ~/cloudbalance/backend/requirements.txt
+
+# On cb-worker-1..3:
+~/cloudbalance/venv/bin/pip install -r ~/cloudbalance/worker/requirements.txt
+```
+
+---
+
+## 4. Service Restarts
+
+Restart workers first so heartbeats resume promptly, then restart controller and reload Nginx:
+
+```bash
+PROJECT="project-c9b99b92-0b26-44df-a3b"
+ZONE="asia-south1-a"
+
+for vm in cb-worker-1 cb-worker-2 cb-worker-3; do
+  gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" "$vm" --command='
+    set -euo pipefail
+    sudo systemctl restart cloudbalance-worker-executor.service
+    sudo systemctl restart cloudbalance-worker-agent.service
+    sudo systemctl --no-pager --full status cloudbalance-worker-executor.service cloudbalance-worker-agent.service | head -n 30
+  '
+done
+
+gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-controller --command='
+  set -euo pipefail
+  sudo systemctl restart redis-server
+  sudo systemctl restart cloudbalance-controller.service
+  sudo nginx -t && sudo systemctl reload nginx
+  sudo systemctl --no-pager --full status cloudbalance-controller.service | head -n 20
+'
+```
+
+---
+
+## 5. Preflight & Live Smoke Verification
+
+Run on `cb-controller` via IAP SSH:
+
+```bash
+gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-controller --command='
+  set -euo pipefail
+  cd ~/cloudbalance
+  ~/cloudbalance/venv/bin/python scripts/preflight.py --env-file /etc/cloudbalance/controller.env
+  curl -sf http://127.0.0.1:8000/ready
+  echo ""
+'
+```
+
+Confirm telemetry heartbeats carry live `active_task_count`, `queue_length`, `concurrency_limit`, and `queue_capacity`:
+
+```bash
+gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-controller --command='
+  set -euo pipefail
+  redis-cli KEYS "cluster:worker:*" | sort | while read -r k; do
+    echo "=== $k ==="
+    redis-cli GET "$k"
+    echo ""
+  done
+'
+```
+
+Run the live smoke test (`scripts/smoke_test.py`) with controller secrets sourced from `/etc/cloudbalance/controller.env`:
+
+```bash
+gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-controller --command='
+  set -euo pipefail
+  cd ~/cloudbalance
+  set -a
+  source /etc/cloudbalance/controller.env
+  set +a
+  export CB_BASE_URL="http://127.0.0.1:8000"
+  ~/cloudbalance/venv/bin/python scripts/smoke_test.py
+'
+```
+
+---
+
+## 6. Fair ABBA Benchmark Matrix Execution
+
+`scripts/benchmark_matrix.py` reads the controller admin token **exclusively** from `ADMIN_TOKEN` or `CB_ADMIN_TOKEN` (never a CLI argument, never printed/logged).
+
+Run from `cb-controller` so traffic uses identical loopback/VPC timing across ABBA blocks (`MILP -> RR -> RR -> MILP`):
+
+```bash
+gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-controller --command='
+  set -euo pipefail
+  cd ~/cloudbalance
+  set -a
+  source /etc/cloudbalance/controller.env
+  set +a
+  export ADMIN_TOKEN="${CB_ADMIN_TOKEN:-${ADMIN_TOKEN:-}}"
+  export CB_BASE_URL="http://127.0.0.1:8000"
+  OUT_DIR="/var/lib/cloudbalance/data/matrix_equal_$(date -u +%Y%m%dT%H%M%SZ)"
+
+  ~/cloudbalance/venv/bin/python scripts/benchmark_matrix.py \
+    --scenario equal_workers \
+    --repeats 5 \
+    --duration 30 \
+    --lambda-rate 3.0 \
+    --heavy-ratio 0.5 \
+    --seed 42 \
+    --cooldown 5 \
+    --output-dir "$OUT_DIR"
+'
+```
+
+Additional neutral matrix scenarios supported by `scripts/benchmark_matrix.py`:
+- `equal_workers`
+- `near_saturation`
+- `one_slow_worker`
+- `worker_count_scaling`
+- `duration_scaling`
+
+For phone/browser sync tests via `/client` and `/ops`:
+1. Open `http://<CONTROLLER_EXTERNAL_IP>/client` on each client device before clicking **Start** on `/ops`, verifying **Sync with admin test: ON** and confirming all expected `client_id`s appear under **Clients Ready** on `/ops`.
+2. Set **Arming Delay (s)** (`3..30`s, e.g. `10`–`15`s for multi-device demos) so all browsers catch the `armed` window before `start_at`.
+
+---
+
+## 7. `WORKER_CONCURRENCY_LIMIT=1` Slow-Worker Toggle & Restore
+
+Before running `--scenario one_slow_worker`, throttle `cb-worker-1` only (never `WORKER_TIME_SCALE`), verify its updated heartbeat, run the matrix, and restore immediately afterward:
+
+```bash
+PROJECT="project-c9b99b92-0b26-44df-a3b"
+ZONE="asia-south1-a"
+
+# 1) Set WORKER_CONCURRENCY_LIMIT=1 on cb-worker-1 (back up env first)
+gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-worker-1 --command='
+  set -euo pipefail
+  sudo cp /etc/cloudbalance/worker.env /etc/cloudbalance/worker.env.bak
+  if sudo grep -q "^WORKER_CONCURRENCY_LIMIT=" /etc/cloudbalance/worker.env; then
+    sudo sed -i "s/^WORKER_CONCURRENCY_LIMIT=.*/WORKER_CONCURRENCY_LIMIT=1/" /etc/cloudbalance/worker.env
+  else
+    echo "WORKER_CONCURRENCY_LIMIT=1" | sudo tee -a /etc/cloudbalance/worker.env >/dev/null
+  fi
+  sudo systemctl restart cloudbalance-worker-executor.service cloudbalance-worker-agent.service
+  curl -sf http://127.0.0.1:8001/status
+  echo ""
+'
+
+# 2) Run one_slow_worker matrix on cb-controller
+gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-controller --command='
+  set -euo pipefail
+  cd ~/cloudbalance
+  set -a
+  source /etc/cloudbalance/controller.env
+  set +a
+  export ADMIN_TOKEN="${CB_ADMIN_TOKEN:-${ADMIN_TOKEN:-}}"
+  export CB_BASE_URL="http://127.0.0.1:8000"
+  ~/cloudbalance/venv/bin/python scripts/benchmark_matrix.py \
+    --scenario one_slow_worker \
+    --repeats 5 \
+    --yes \
+    --output-dir "/var/lib/cloudbalance/data/matrix_slow_$(date -u +%Y%m%dT%H%M%SZ)"
+'
+
+# 3) Restore cb-worker-1 original /etc/cloudbalance/worker.env
+gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-worker-1 --command='
+  set -euo pipefail
+  sudo mv /etc/cloudbalance/worker.env.bak /etc/cloudbalance/worker.env
+  sudo chmod 600 /etc/cloudbalance/worker.env
+  sudo systemctl restart cloudbalance-worker-executor.service cloudbalance-worker-agent.service
+  curl -sf http://127.0.0.1:8001/status
+  echo ""
+'
+```
+
+---
+
+## 8. Download Raw Results to Workstation
+
+Always download `/var/lib/cloudbalance/data/test_summary.csv`, `test_log.csv`, and all `matrix_*` JSON/CSV outputs after benchmarks finish:
+
+```bash
+PROJECT="project-c9b99b92-0b26-44df-a3b"
+ZONE="asia-south1-a"
+LOCAL_OUT="./gcp-results/$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$LOCAL_OUT"
+
+gcloud compute scp --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" --recurse \
+  "cb-controller:/var/lib/cloudbalance/data/*" "$LOCAL_OUT/"
+
+ls -lh "$LOCAL_OUT"
+```
+
+---
+
+## 9. Boot Auto-Start Verification
+
+Verify that all runtime services start automatically on VM boot (`enabled`):
+
+```bash
+PROJECT="project-c9b99b92-0b26-44df-a3b"
+ZONE="asia-south1-a"
+
+gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-controller --command='
+  sudo systemctl enable redis-server cloudbalance-controller.service nginx
+  systemctl is-enabled redis-server cloudbalance-controller.service nginx
+'
+
+for vm in cb-worker-1 cb-worker-2 cb-worker-3; do
+  gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" "$vm" --command='
+    sudo systemctl enable cloudbalance-worker-executor.service cloudbalance-worker-agent.service
+    systemctl is-enabled cloudbalance-worker-executor.service cloudbalance-worker-agent.service
+  '
+done
+```
+
+---
+
+## 10. Post-Experiment Networking & Firewall Cleanup (Cost / Exposure Control)
+
+Once benchmarking and external browser testing are complete, inspect and tear down temporary NAT/router and permissive firewall rules (`cb-nat`, `cb-router`, `cb-allow-8000`, `cb-allow-iap-ssh`), plus stop idle VMs:
+
+```bash
+PROJECT="project-c9b99b92-0b26-44df-a3b"
+REGION="asia-south1"
+ZONE="asia-south1-a"
+
+# 1) Remove temporary Cloud NAT & Router (stops NAT gateway charges)
+gcloud compute routers nats delete cb-nat \
+  --router=cb-router --region="$REGION" --project="$PROJECT" --quiet
+
+gcloud compute routers delete cb-router \
+  --region="$REGION" --project="$PROJECT" --quiet
+
+# 2) Remove temporary firewall rules
+gcloud compute firewall-rules delete cb-allow-8000 cb-allow-iap-ssh \
+  --project="$PROJECT" --quiet
+
+# 3) Stop instances when idle (or delete once results are archived)
+gcloud compute instances stop cb-controller cb-worker-1 cb-worker-2 cb-worker-3 \
+  --zone="$ZONE" --project="$PROJECT"
+
+# 4) Verify remaining resources
+gcloud compute routers list --project="$PROJECT"
+gcloud compute firewall-rules list --project="$PROJECT" --filter="name~'^cb-'"
+gcloud compute instances list --project="$PROJECT"
+```

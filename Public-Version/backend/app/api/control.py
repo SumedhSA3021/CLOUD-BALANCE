@@ -12,7 +12,12 @@ from app.models.schemas import (
     SchedulerControlRequest,
     TrafficControlRequest,
 )
-from app.schedulers.ortools_milp import get_solver_call_count, reset_solver_call_count
+from app.schedulers.ortools_milp import (
+    get_fallback_call_count,
+    get_solver_call_count,
+    reset_fallback_call_count,
+    reset_solver_call_count,
+)
 from app.schedulers.test_hooks import is_test_running
 from app.services.broadcaster import WebSocketBroadcaster
 from app.services.cluster_state import ClusterStateService
@@ -53,15 +58,19 @@ async def switch_scheduler(
 
 @router.get("/solver-metrics")
 async def get_solver_metrics() -> dict[str, Any]:
-    """Retrieve cumulative OR-Tools solver call count."""
-    return {"solver_call_count": get_solver_call_count()}
+    """Retrieve cumulative OR-Tools solver and fallback call counts."""
+    return {
+        "solver_call_count": get_solver_call_count(),
+        "milp_fallback_count": get_fallback_call_count(),
+    }
 
 
 @router.post("/solver-metrics/reset")
 async def reset_solver_metrics() -> dict[str, Any]:
-    """Reset OR-Tools solver call count to 0."""
+    """Reset OR-Tools solver and fallback call counts to 0."""
     reset_solver_call_count()
-    return {"status": "reset", "solver_call_count": 0}
+    reset_fallback_call_count()
+    return {"status": "reset", "solver_call_count": 0, "milp_fallback_count": 0}
 
 
 @router.post("/traffic")

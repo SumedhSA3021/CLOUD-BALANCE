@@ -15,6 +15,42 @@ from app.schedulers.base import BaseScheduler, BatchAssignmentResult, InFlightTr
 logger = get_logger("scheduler.ortools_milp")
 
 SOLVER_CALL_COUNT: int = 0
+FALLBACK_CALL_COUNT: int = 0
+
+# Normalized objective weights (all resource terms scaled by /100.0 into ~[0, 1+])
+_W_PEAK_CPU: float = 1.0
+# Non-peak CPU uses the same 1.0 normalization as peak Z (scaled by 1/num_tasks per batch
+# so multi-task batches never sacrifice Z), giving 1% base CPU equal weight to 1% peak CPU.
+_W_BASE_CPU: float = 1.0
+_W_PEAK_MEM: float = 0.05
+_W_BASE_MEM: float = 0.005
+_W_CPU_SLACK: float = 2.0  # Gentle 2x CPU slack avoids cap when possible without swamping balance
+_W_MEM_SLACK: float = 20.0  # Keeps >=90% RAM breach more expensive than Z + base CPU diffs
+_W_QUEUE_PER_TASK: float = 0.15  # Uncapped queue cost; > _W_CUMUL_CAP so queued backlog always dominates cumul
+# Rule: 10% non-peak CPU gap (0.10) ~= 1 cumulative dispatch; _W_CUMUL_STEP=0.09 sits just under
+# 0.10 and above the 4% idle-jitter soak bound (0.04 * (_W_PEAK_CPU + _W_BASE_CPU) + 0.002 = 0.082).
+_W_CUMUL_STEP: float = 0.09
+_W_CUMUL_CAP: float = 0.14  # Caps cumul equalization below >=14% non-peak CPU, >=9% peak CPU, and >=1 queue
+_W_RR_ORDER: float = 0.001
+# Normalized execution-slot occupancy weights: occupancy = (active + queue [+ unreflected]) / concurrency_limit
+# equals 1.0 at 100% execution-slot saturation, matching 100% CPU utilization (_W_PEAK_CPU=1.0, _W_BASE_CPU=1.0).
+_W_PEAK_OCC: float = 1.0
+_W_BASE_OCC: float = 1.0
+# Strong HTTP 503 shedding avoidance when queue_length >= queue_capacity - 1: exceeds full [0, 2.0] CPU span
+# plus soft CPU slack (~0.3 at 100%) so non-shedding workers win over near-503 nodes, while < _W_MEM_SLACK (20.0).
+_W_SHED_PENALTY: float = 5.0
+
+
+def _is_near_queue_capacity(
+    eff_slots: int,
+    eff_queue: int,
+    conc_limit: int,
+    queue_cap: int,
+) -> bool:
+    """Return True when a worker has <= 1 free queue slot and risks immediate 503 shedding."""
+    if queue_cap >= 2:
+        return eff_queue >= queue_cap - 1
+    return eff_queue >= 1 or eff_slots >= conc_limit
 
 
 def get_solver_call_count() -> int:
@@ -28,24 +64,36 @@ def reset_solver_call_count() -> None:
     SOLVER_CALL_COUNT = 0
 
 
+def get_fallback_call_count() -> int:
+    """Return the cumulative number of times MILP fell back to degraded greedy assignment."""
+    return FALLBACK_CALL_COUNT
+
+
+def reset_fallback_call_count() -> None:
+    """Reset the MILP degraded fallback call counter to 0."""
+    global FALLBACK_CALL_COUNT
+    FALLBACK_CALL_COUNT = 0
+
+
 class ORToolsMILPScheduler(BaseScheduler):
     """Adaptive multi-resource MILP scheduler minimizing peak worker CPU utilization.
 
-    Formulation:
+    Formulation (normalized ~[0, 1+] objective):
       - Binary decision variables: X[i, j] in {0, 1} for task i, worker j.
-      - Continuous minimax peak CPU variable: Z in [0, 100].
-      - Continuous minimax peak Memory % variable: M in [0, 100].
+      - Continuous minimax peak CPU / RAM % variables: Z >= 0, M >= 0.
+      - Soft capacity slack variables: cpu_slack[j] >= 0, mem_slack[j] >= 0.
       - Constraints:
           1) Single assignment: sum_j X[i, j] == 1 for all i
-          2) Hard CPU cap: current_cpu_j + in_flight_cpu_j + sum_i cpu_i * X[i, j] <= 85.0
-          3) Hard RAM cap: current_mem_j + in_flight_mem_j + sum_i mem_i * X[i, j] <= 0.90 * total_mem_j
+          2) Soft CPU cap: projected_cpu_j - cpu_slack_j <= cpu_cap_pct (85.0)
+          3) Soft RAM cap: projected_mem_pct_j - mem_slack_j <= mem_cap_pct (90.0)
           4) Peak CPU bound: projected_cpu_j <= Z for all j
           5) Peak RAM % bound: projected_mem_pct_j <= M for all j
       - Objective:
-          Minimize Z + 0.001 * M
-      - Fallback on INFEASIBLE:
-          Greedily route each task in the batch to the worker with the lowest projected load,
-          marking degraded=True and emitting a dashboard warning.
+          Minimize normalized peak Z/M + soft slacks + secondary base load + uncapped queue
+          pressure + bounded cumulative tie-break + round-robin tie-breaker.
+      - Fallback when solver is unavailable:
+          Greedily route each task using the same normalized weights, incrementing
+          FALLBACK_CALL_COUNT and marking degraded=True.
     """
 
     def __init__(
@@ -81,27 +129,77 @@ class ORToolsMILPScheduler(BaseScheduler):
         reason: str,
         record_in_flight: bool,
         tie_break_costs: list[float] | None = None,
+        eff_slots: list[int] | None = None,
+        eff_queues: list[int] | None = None,
+        free_exec_slots: list[int] | None = None,
+        conc_limits: list[int] | None = None,
+        queue_caps: list[int] | None = None,
     ) -> BatchAssignmentResult:
-        """Greedy lowest-projected-load assignment when the MILP is infeasible."""
+        """Greedy lowest-projected-load assignment when the OR-Tools solver is unavailable."""
+        global FALLBACK_CALL_COUNT
+        FALLBACK_CALL_COUNT += 1
+
         proj_cpus = list(base_cpus)
         proj_mems = list(base_mems)
         assignments: dict[str, str] = {}
         tb_costs = tie_break_costs if tie_break_costs is not None else [0.0] * len(workers)
 
+        capacity_aware = (
+            eff_slots is not None
+            and eff_queues is not None
+            and free_exec_slots is not None
+            and conc_limits is not None
+            and queue_caps is not None
+        )
+        proj_slots = list(eff_slots) if eff_slots is not None else []
+        added_slots = [0] * len(workers)
+
+        base_scale = 1.0 / max(1, len(batch))
         for task in batch:
             best_j = 0
             best_score = float("inf")
+            curr_occs = (
+                [proj_slots[k] / float(conc_limits[k]) for k in range(len(workers))]
+                if capacity_aware and conc_limits is not None
+                else []
+            )
             for j in range(len(workers)):
                 candidate_cpu = proj_cpus[j] + task.cpu_demand_pct
                 candidate_mem_pct = ((proj_mems[j] + task.mem_demand_mb) / total_mems[j]) * 100.0
-                # Penalize cap violations heavily while still picking lowest projected node
-                over_cpu = max(0.0, candidate_cpu - self.cpu_cap_pct) * 10.0
-                over_mem = max(0.0, candidate_mem_pct - self.mem_cap_pct) * 10.0
+                over_cpu = max(0.0, candidate_cpu - self.cpu_cap_pct)
+                over_mem = max(0.0, candidate_mem_pct - self.mem_cap_pct)
+                cap_term = 0.0
+                if (
+                    capacity_aware
+                    and eff_queues is not None
+                    and free_exec_slots is not None
+                    and conc_limits is not None
+                    and queue_caps is not None
+                ):
+                    cand_occ = (proj_slots[j] + 1) / float(conc_limits[j])
+                    peak_occ = max(
+                        [cand_occ] + [curr_occs[k] for k in range(len(workers)) if k != j]
+                    )
+                    proj_q = eff_queues[j] + max(0, added_slots[j] - free_exec_slots[j])
+                    shed_pen = (
+                        _W_SHED_PENALTY
+                        if _is_near_queue_capacity(
+                            proj_slots[j], proj_q, conc_limits[j], queue_caps[j]
+                        )
+                        else 0.0
+                    )
+                    cap_term = (
+                        _W_PEAK_OCC * peak_occ
+                        + (_W_BASE_OCC * base_scale) * curr_occs[j]
+                        + shed_pen
+                    )
                 score = (
-                    candidate_cpu
-                    + 0.05 * candidate_mem_pct
-                    + over_cpu
-                    + over_mem
+                    _W_PEAK_CPU * (candidate_cpu / 100.0)
+                    + (_W_BASE_CPU * base_scale) * (proj_cpus[j] / 100.0)
+                    + _W_PEAK_MEM * (candidate_mem_pct / 100.0)
+                    + _W_CPU_SLACK * (over_cpu / 100.0)
+                    + _W_MEM_SLACK * (over_mem / 100.0)
+                    + cap_term
                     + (tb_costs[j] if j < len(tb_costs) else 0.0)
                 )
                 if score < best_score:
@@ -112,6 +210,9 @@ class ORToolsMILPScheduler(BaseScheduler):
             assignments[task.task_id] = chosen_worker.worker_id
             proj_cpus[best_j] += task.cpu_demand_pct
             proj_mems[best_j] += task.mem_demand_mb
+            if capacity_aware:
+                proj_slots[best_j] += 1
+                added_slots[best_j] += 1
             if record_in_flight:
                 self.in_flight.reserve(task, chosen_worker.worker_id)
 
@@ -182,32 +283,70 @@ class ORToolsMILPScheduler(BaseScheduler):
         total_mems: list[float] = []
         tie_break_costs: list[float] = []
 
+        raw_conc_limits = [getattr(w, "concurrency_limit", None) for w in workers]
+        raw_queue_caps = [getattr(w, "queue_capacity", None) for w in workers]
+        capacity_aware = all(
+            c is not None and int(c) >= 1 and q is not None and int(q) >= 0
+            for c, q in zip(raw_conc_limits, raw_queue_caps, strict=True)
+        )
+        conc_limits = [int(c) for c in raw_conc_limits] if capacity_aware else []
+        queue_caps = [int(q) for q in raw_queue_caps] if capacity_aware else []
+        eff_slots_list: list[int] = []
+        eff_queues_list: list[int] = []
+        free_exec_slots_list: list[int] = []
+        shed_penalties: list[float] = []
+
         cumul_counts = [live_dispatch_tracker.get_worker_cumulative(w.worker_id) for w in workers]
         min_cumul = min(cumul_counts) if cumul_counts else 0
+        mean_batch_cpu = (
+            sum(t.cpu_demand_pct for t in batch) / num_tasks if num_tasks > 0 else 15.0
+        )
+        mean_batch_mem = (
+            sum(t.mem_demand_mb for t in batch) / num_tasks if num_tasks > 0 else 128.0
+        )
 
         for j, w in enumerate(workers):
-            if_cpu, if_mem, if_cnt = self.in_flight.get_worker_in_flight(w.worker_id, now_mono)
-            inflight_count = max(if_cnt, self.in_flight.get_count(w.worker_id))
-            inflight_load = max(if_cpu, float(inflight_count) * 15.0)
-            inflight_mem = max(if_mem, float(inflight_count) * 128.0)
-
-            queue_len = float(
-                getattr(w, "queue_length", 0)
-                or getattr(w, "active_task_count", 0)
-                or 0
+            # Track ONLY dispatched tasks not yet reflected in worker telemetry (active + queued)
+            active_cnt = max(0, int(getattr(w, "active_task_count", 0) or 0))
+            raw_queue = max(0, int(getattr(w, "queue_length", 0) or 0))
+            unreflected_cpu, unreflected_mem, unreflected_cnt = self.in_flight.get_unreflected_load(
+                w.worker_id,
+                active_task_count=active_cnt,
+                queue_length=raw_queue,
+                default_cpu_pct=mean_batch_cpu,
+                default_mem_mb=mean_batch_mem,
+                now_mono=now_mono,
+                heartbeat_timestamp=getattr(w, "timestamp", None),
             )
-            queue_penalty = min(20.0, queue_len * 5.0)
+
+            # Use real queue_length only; never conflate 0 queued with active_task_count
+            queue_penalty = _W_QUEUE_PER_TASK * float(raw_queue)
 
             rel_cumul = max(0, cumul_counts[j] - min_cumul)
-            cumul_penalty = min(20.0, float(rel_cumul) * 5.0)
+            cumul_penalty = min(_W_CUMUL_CAP, _W_CUMUL_STEP * float(rel_cumul))
 
-            # Hard cap checks track true utilization + active in-flight load (no unbounded drift)
-            base_cpus.append(float(w.cpu_percent) + inflight_load)
-            base_mems.append(float(w.memory_used_mb) + inflight_mem)
+            base_cpus.append(float(w.cpu_percent) + unreflected_cpu)
+            base_mems.append(float(w.memory_used_mb) + unreflected_mem)
             total_mems.append(max(1.0, float(w.memory_total_mb)))
 
+            if capacity_aware:
+                pending_cnt = max(0, int(unreflected_cnt))
+                conc_limit = conc_limits[j]
+                q_cap = queue_caps[j]
+                free_slots = max(0, conc_limit - active_cnt)
+                eff_slots = active_cnt + raw_queue + pending_cnt
+                eff_queue = raw_queue + max(0, pending_cnt - free_slots)
+                eff_slots_list.append(eff_slots)
+                eff_queues_list.append(eff_queue)
+                free_exec_slots_list.append(free_slots)
+                shed_penalties.append(
+                    _W_SHED_PENALTY
+                    if _is_near_queue_capacity(eff_slots, eff_queue, conc_limit, q_cap)
+                    else 0.0
+                )
+
             rr_order = (j - self._rr_tie_break) % num_workers
-            tie_break_costs.append(queue_penalty + cumul_penalty + float(rr_order) * 0.01)
+            tie_break_costs.append(queue_penalty + cumul_penalty + float(rr_order) * _W_RR_ORDER)
 
         if num_tasks == 0:
             elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
@@ -241,6 +380,11 @@ class ORToolsMILPScheduler(BaseScheduler):
                 reason="SOLVER_UNAVAILABLE",
                 record_in_flight=record_in_flight,
                 tie_break_costs=tie_break_costs,
+                eff_slots=eff_slots_list if capacity_aware else None,
+                eff_queues=eff_queues_list if capacity_aware else None,
+                free_exec_slots=free_exec_slots_list if capacity_aware else None,
+                conc_limits=conc_limits if capacity_aware else None,
+                queue_caps=queue_caps if capacity_aware else None,
             )
 
         solver.SetTimeLimit(int(self.time_limit_ms))
@@ -251,46 +395,73 @@ class ORToolsMILPScheduler(BaseScheduler):
             for i in range(num_tasks)
         ]
 
-        # Continuous minimax variables Z (peak CPU %) and M (peak RAM %)
-        z_var: Any = solver.NumVar(0.0, 100.0, "Z")
-        m_var: Any = solver.NumVar(0.0, 100.0, "M")
+        # Continuous minimax variables Z (peak CPU %) and M (peak RAM %) - unbounded above for soft-slack feasibility
+        inf = solver.infinity()
+        z_var: Any = solver.NumVar(0.0, inf, "Z")
+        m_var: Any = solver.NumVar(0.0, inf, "M")
+        cpu_slack_vars: list[Any] = [solver.NumVar(0.0, inf, f"cpu_slack_{j}") for j in range(num_workers)]
+        mem_slack_vars: list[Any] = [solver.NumVar(0.0, inf, f"mem_slack_{j}") for j in range(num_workers)]
+        occ_peak_var: Any = solver.NumVar(0.0, inf, "O") if capacity_aware else None
 
         # Constraint 1: Each task i must be assigned to exactly 1 worker j
         for i in range(num_tasks):
             solver.Add(solver.Sum(x_vars[i]) == 1)
 
-        # Constraints 2, 3, 4, 5 per worker j
-        mem_cap_fraction = self.mem_cap_pct / 100.0
+        # Constraints 2, 3, 4, 5 per worker j (soft cap slack keeps solver feasible above threshold)
         for j in range(num_workers):
             added_cpu_expr = solver.Sum([batch[i].cpu_demand_pct * x_vars[i][j] for i in range(num_tasks)])
             added_mem_expr = solver.Sum([batch[i].mem_demand_mb * x_vars[i][j] for i in range(num_tasks)])
 
             projected_cpu_expr = base_cpus[j] + added_cpu_expr
-            projected_mem_expr = base_mems[j] + added_mem_expr
-            mem_limit_mb = mem_cap_fraction * total_mems[j]
+            projected_mem_pct_expr = (base_mems[j] + added_mem_expr) * (100.0 / total_mems[j])
 
-            # If a worker is already above cap before this batch, forbid assigning new tasks to it
-            # so other healthy workers can still solve feasibly.
-            if base_cpus[j] > self.cpu_cap_pct or base_mems[j] > mem_limit_mb:
-                for i in range(num_tasks):
-                    solver.Add(x_vars[i][j] == 0)
-            else:
-                solver.Add(projected_cpu_expr <= self.cpu_cap_pct)
-                solver.Add(projected_mem_expr <= mem_limit_mb)
-                solver.Add(projected_cpu_expr <= z_var)
-                solver.Add((projected_mem_expr * (100.0 / total_mems[j])) <= m_var)
+            solver.Add(projected_cpu_expr - cpu_slack_vars[j] <= self.cpu_cap_pct)
+            solver.Add(projected_mem_pct_expr - mem_slack_vars[j] <= self.mem_cap_pct)
+            solver.Add(projected_cpu_expr <= z_var)
+            solver.Add(projected_mem_pct_expr <= m_var)
 
-        # Objective: minimize Z + 0.001 * peak RAM % + tie-break penalty
-        # The tie-break penalty breaks equal-cost ties by fewest cumulative dispatches in current test,
-        # then round-robin order, spreading load evenly across all workers under light load.
-        tie_break_expr = solver.Sum(
+            if capacity_aware and occ_peak_var is not None:
+                added_tasks_j = solver.Sum([x_vars[i][j] for i in range(num_tasks)])
+                projected_occ_expr = (eff_slots_list[j] + added_tasks_j) / float(conc_limits[j])
+                solver.Add(projected_occ_expr <= occ_peak_var)
+
+        # Normalized objective: peak Z/M + soft capacity slacks + per-assignment secondary load/queue/tie-break
+        slack_expr = solver.Sum(
             [
-                tie_break_costs[j] * x_vars[i][j]
+                _W_CPU_SLACK * (cpu_slack_vars[j] / 100.0)
+                + _W_MEM_SLACK * (mem_slack_vars[j] / 100.0)
+                for j in range(num_workers)
+            ]
+        )
+        base_scale = 1.0 / max(1, num_tasks)
+        per_assign_costs = [
+            (_W_BASE_CPU * base_scale) * (base_cpus[j] / 100.0)
+            + (_W_BASE_MEM * base_scale) * (base_mems[j] / total_mems[j])
+            + (
+                (_W_BASE_OCC * base_scale) * (float(eff_slots_list[j]) / float(conc_limits[j]))
+                + shed_penalties[j]
+                if capacity_aware
+                else 0.0
+            )
+            + tie_break_costs[j]
+            for j in range(num_workers)
+        ]
+        per_assign_expr = solver.Sum(
+            [
+                per_assign_costs[j] * x_vars[i][j]
                 for i in range(num_tasks)
                 for j in range(num_workers)
             ]
         )
-        solver.Minimize(z_var + 0.001 * m_var + tie_break_expr)
+        objective_expr = (
+            _W_PEAK_CPU * (z_var / 100.0)
+            + _W_PEAK_MEM * (m_var / 100.0)
+            + slack_expr
+            + per_assign_expr
+        )
+        if capacity_aware and occ_peak_var is not None:
+            objective_expr = objective_expr + _W_PEAK_OCC * occ_peak_var
+        solver.Minimize(objective_expr)
 
         global SOLVER_CALL_COUNT
         SOLVER_CALL_COUNT += 1
@@ -309,6 +480,11 @@ class ORToolsMILPScheduler(BaseScheduler):
                 reason="CAPACITY_CAPS_EXCEEDED",
                 record_in_flight=record_in_flight,
                 tie_break_costs=tie_break_costs,
+                eff_slots=eff_slots_list if capacity_aware else None,
+                eff_queues=eff_queues_list if capacity_aware else None,
+                free_exec_slots=free_exec_slots_list if capacity_aware else None,
+                conc_limits=conc_limits if capacity_aware else None,
+                queue_caps=queue_caps if capacity_aware else None,
             )
 
         assignments: dict[str, str] = {}

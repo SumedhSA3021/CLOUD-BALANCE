@@ -3,6 +3,8 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { Header } from "../components/Header";
+import { SummaryComparisonPanel } from "../components/SummaryComparisonPanel";
+import type { TestSummaryRow } from "../lib/api";
 import { ClientLoadPage, sampleExponentialGapMs } from "../pages/ClientLoadPage";
 import { DashboardPage } from "../pages/DashboardPage";
 import { OpsCenterPage } from "../pages/OpsCenterPage";
@@ -88,6 +90,7 @@ vi.mock("../lib/api", () => ({
   fetchBenchmarkRuns: vi.fn(async () => []),
   fetchStatsSummary: vi.fn(async () => []),
   fetchTestStatus: vi.fn(async () => ({ state: "idle", sent: 0, ok: 0, failed: 0 })),
+  fetchRegisteredClients: vi.fn(async () => ({ count: 0, clients: [], window_sec: 10.0 })),
   fetchLiveDispatchStats: vi.fn(async () => ({
     window_seconds: 60,
     timestamps: [],
@@ -163,6 +166,8 @@ describe("CloudBalance Frontend Components & Pages", () => {
     );
 
     expect(screen.getByText(/Workload Portal/i)).toBeInTheDocument();
+    expect(screen.getByText(/Task Portal/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Client Portal/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /\/ops/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Benchmark/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Ops Center/i })).not.toBeInTheDocument();
@@ -462,7 +467,16 @@ describe("CloudBalance Frontend Components & Pages", () => {
       const typeSelect = screen.getByLabelText(/Task type/i) as HTMLSelectElement;
       const startBtn = screen.getByRole("button", { name: /Start Poisson/i });
       const stopBtn = screen.getByRole("button", { name: /^Stop$/i });
+      const syncSwitch = screen.getByRole("switch", { name: /Sync with admin test/i });
 
+      expect(syncSwitch).toHaveAttribute("aria-checked", "true");
+      expect(rateInput).toBeDisabled();
+      expect(typeSelect).toBeDisabled();
+      expect(startBtn).toBeDisabled();
+
+      // Switch to Manual mode to verify manual Poisson controls
+      fireEvent.click(syncSwitch);
+      expect(syncSwitch).toHaveAttribute("aria-checked", "false");
       expect(rateInput.value).toBe("3");
       expect(typeSelect).not.toBeDisabled();
       expect(stopBtn).toBeDisabled();
@@ -515,7 +529,7 @@ describe("CloudBalance Frontend Components & Pages", () => {
     }
   });
 
-  it("ClientLoadPage (c) shows 409 draining notice and continues Poisson loop until Stop", async () => {
+  it("ClientLoadPage (c) shows 409 draining notice and auto-stops Poisson loop on 409", async () => {
     const { ApiError, submitContractTask } = await import("../lib/api");
     vi.spyOn(Math, "random").mockReturnValue(0.5); // exp(-ln(0.5)/3)*1000 ~= 231ms
     vi.useFakeTimers();
@@ -532,6 +546,7 @@ describe("CloudBalance Frontend Components & Pages", () => {
       </MemoryRouter>
     );
 
+    fireEvent.click(screen.getByRole("switch", { name: /Sync with admin test/i }));
     fireEvent.click(screen.getByRole("button", { name: /Start Poisson/i }));
 
     await act(async () => {
@@ -539,15 +554,15 @@ describe("CloudBalance Frontend Components & Pages", () => {
     });
     expect(screen.getByText(/Test finishing, try again in a few seconds/i)).toBeInTheDocument();
     expect(screen.getByTestId("client-failed")).toHaveTextContent("1");
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Stopped");
+    expect(vi.mocked(submitContractTask)).toHaveBeenCalledTimes(1);
 
-    // Loop stays alive and dispatches subsequent tick cleanly
+    // Loop must stay stopped after 409 and NOT dispatch any subsequent requests
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(260);
+      await vi.advanceTimersByTimeAsync(1500);
     });
-    expect(vi.mocked(submitContractTask).mock.calls.length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByTestId("client-ok")).toHaveTextContent("1");
-
-    fireEvent.click(screen.getByRole("button", { name: /^Stop$/i }));
+    expect(vi.mocked(submitContractTask)).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("client-ok")).toHaveTextContent("0");
 
     // Confirm shared payload builders match PublicTasksPage exact light/heavy shapes
     expect(buildLightCgpaRequest("public-web-client")).toEqual({
@@ -624,5 +639,273 @@ describe("CloudBalance Frontend Components & Pages", () => {
     expect(screen.queryByRole("button", { name: /Client Portal/i })).not.toBeInTheDocument();
     expect(container.querySelector('a[href="/client"], button[href="/client"]')).toBeNull();
     expect(container.querySelector('a[href="/"]')).toBeNull();
+  });
+
+  it("renders Equal (0) on tied failures, N/A (baseline 0) on zero RR baseline, and neutral 0.0% tie label", () => {
+    const baseRow: TestSummaryRow = {
+      test_id: "t-rr",
+      mode: "round_robin",
+      seed: "42",
+      duration_s: "30",
+      lambda_per_client: "4",
+      heavy_ratio: "0.3",
+      requests: "100",
+      failed: "0",
+      avg_ms: "100.0",
+      p50_ms: "90.0",
+      p95_ms: "180.0",
+      max_ms: "220.0",
+      max_queue_ms: "12.0",
+      throughput_rps: "3.33",
+      worker1_busy_ms: "1000",
+      worker2_busy_ms: "1000",
+      worker3_busy_ms: "1000",
+      busy_time_stddev: "0.0",
+      clients_seen: "3",
+      ok_count: "100",
+      rejected_503_count: "0",
+      other_failed_count: "0",
+      rejection_rate_pct: "0",
+      goodput_rps: "3.33",
+    };
+
+    const { rerender } = render(
+      <SummaryComparisonPanel
+        summaryRows={[
+          baseRow,
+          { ...baseRow, test_id: "t-milp", mode: "milp", busy_time_stddev: "25.0" },
+        ]}
+        summaryError={null}
+        onRefresh={() => {}}
+        onDownload={() => {}}
+      />
+    );
+
+    expect(screen.getByText(/Avg Latency \(avg_ms, ok only\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/503 Rejections \(rejected_503_count\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Goodput \(goodput_rps, ok\/s\)/i)).toBeInTheDocument();
+    expect(screen.queryByText(/-0 fewer failures/i)).not.toBeInTheDocument();
+    expect(screen.getAllByText(/^Equal \(0\)$/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(/^0\.0% \(Equal\)$/).length).toBeGreaterThanOrEqual(3);
+    expect(screen.getByText(/^N\/A \(baseline 0\)$/)).toBeInTheDocument();
+    expect(screen.queryByText(/\(Faster\)/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\(Fairer Distribution\)/i)).not.toBeInTheDocument();
+
+    rerender(
+      <SummaryComparisonPanel
+        summaryRows={[
+          { ...baseRow, avg_ms: "0.0", p95_ms: "0.0", goodput_rps: "0" },
+          {
+            ...baseRow,
+            test_id: "t-milp-2",
+            mode: "milp",
+            avg_ms: "25.0",
+            p95_ms: "40.0",
+            goodput_rps: "1.5",
+          },
+        ]}
+        summaryError={null}
+        onRefresh={() => {}}
+        onDownload={() => {}}
+      />
+    );
+    expect(screen.getAllByText(/^N\/A \(baseline 0\)$/).length).toBeGreaterThanOrEqual(3);
+    expect(screen.queryByText(/Infinity/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/NaN/i)).not.toBeInTheDocument();
+  });
+
+  it("ClientLoadPage Sync mode auto-arms, starts at start_at using /test/status params, ignores manual inputs, and stops at deadline", async () => {
+    const { fetchTestStatus, submitContractTask } = await import("../lib/api");
+    vi.useFakeTimers();
+    const baseMs = 1795890000000;
+    vi.setSystemTime(baseMs);
+
+    const syncedStartSec = baseMs / 1000 + 2;
+    vi.mocked(fetchTestStatus).mockImplementation(async () => ({
+      state: "armed",
+      test_id: "sync-test-1",
+      mode: "milp",
+      start_at: syncedStartSec + 60, // server clock +60s ahead of browser clock
+      duration_s: 4,
+      seed: 99,
+      lambda_per_client: 5,
+      heavy_ratio: 1,
+      server_time: Date.now() / 1000 + 60,
+      sent: 0,
+      ok: 0,
+      failed: 0,
+    }));
+    vi.mocked(submitContractTask).mockResolvedValue({
+      result: { final_hash: "abc", iterations: 150000 },
+      assigned_worker: "worker-2",
+      queue_ms: 0.4,
+      exec_ms: 1.0,
+      total_ms: 1.8,
+    });
+
+    window.history.pushState({}, "", "/client?id=sync-c1");
+    render(
+      <MemoryRouter
+        initialEntries={["/client?id=sync-c1"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <ClientLoadPage />
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Armed");
+    expect(vi.mocked(fetchTestStatus)).toHaveBeenCalledWith("sync-c1", true);
+    expect(vi.mocked(submitContractTask)).toHaveBeenCalledTimes(0);
+
+    // Advance past 2s start_at -> auto-starts and dispatches heavy tasks at lambda=5/s (ignoring default light@3/s)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Streaming");
+    const callsMid = vi.mocked(submitContractTask).mock.calls;
+    expect(callsMid.length).toBeGreaterThanOrEqual(1);
+    expect(callsMid[0][0]).toMatchObject({
+      client_id: "sync-c1",
+      task_type: "heavy",
+      client_rate: 5,
+      client_task_type: "heavy",
+    });
+
+    // Advance past duration_s=4s deadline -> auto-stops
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4500);
+    });
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Stopped");
+    const countAfterDeadline = vi.mocked(submitContractTask).mock.calls.length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(vi.mocked(submitContractTask).mock.calls.length).toBe(countAfterDeadline);
+  });
+
+  it("ClientLoadPage Sync mode catches up during RUNNING, stops when state leaves running, shows unreachable alert, and handles visibilitychange", async () => {
+    const { fetchTestStatus, submitContractTask } = await import("../lib/api");
+    vi.useFakeTimers();
+    const baseMs = 1795891000000;
+    vi.setSystemTime(baseMs);
+
+    vi.mocked(fetchTestStatus).mockRejectedValueOnce(new Error("ECONNREFUSED"));
+    vi.mocked(submitContractTask).mockResolvedValue({
+      result: { cgpa: 9.0 },
+      assigned_worker: "worker-1",
+      queue_ms: 0.2,
+      exec_ms: 0.9,
+      total_ms: 1.4,
+    });
+
+    window.history.pushState({}, "", "/client?id=sync-c2");
+    render(
+      <MemoryRouter
+        initialEntries={["/client?id=sync-c2"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <ClientLoadPage />
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(screen.getByTestId("client-controller-unreachable")).toHaveTextContent(
+      /Controller unreachable/i
+    );
+
+    // Controller recovers mid-RUNNING (already 2s elapsed of 10s test)
+    vi.mocked(fetchTestStatus).mockResolvedValue({
+      state: "running",
+      test_id: "sync-test-2",
+      mode: "round_robin",
+      start_at: baseMs / 1000 - 2,
+      duration_s: 10,
+      seed: 7,
+      lambda_per_client: 4,
+      heavy_ratio: 0,
+      server_time: baseMs / 1000 + 1.5,
+      sent: 5,
+      ok: 5,
+      failed: 0,
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    expect(screen.queryByTestId("client-controller-unreachable")).not.toBeInTheDocument();
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Streaming");
+
+    // Simulate background clock jump + visibilitychange catch-up
+    const beforeCatchup = vi.mocked(submitContractTask).mock.calls.length;
+    await act(async () => {
+      vi.setSystemTime(baseMs + 3200);
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+    });
+    expect(vi.mocked(submitContractTask).mock.calls.length).toBeGreaterThan(beforeCatchup);
+
+    // Leaving running -> draining triggers immediate auto-stop on poll
+    vi.mocked(fetchTestStatus).mockResolvedValue({
+      state: "draining",
+      test_id: "sync-test-2",
+      sent: 10,
+      ok: 10,
+      failed: 0,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Stopped");
+    const countOnDrain = vi.mocked(submitContractTask).mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(vi.mocked(submitContractTask).mock.calls.length).toBe(countOnDrain);
+  });
+
+  it("OpsCenterPage supports bounded arming_delay_sec (3..30) and shows ready clients from /admin/test/clients", async () => {
+    const { startAdminTest, fetchRegisteredClients } = await import("../lib/api");
+    vi.mocked(startAdminTest).mockClear();
+    vi.mocked(fetchRegisteredClients).mockResolvedValue({
+      count: 2,
+      clients: ["client-1", "client-2"],
+      window_sec: 10,
+    });
+    sessionStorage.setItem("cb_admin_token", "valid-admin-token");
+    render(
+      <MemoryRouter
+        initialEntries={["/ops"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <OpsCenterPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("ops-clients-ready")).toHaveTextContent(/Clients Ready:\s*2/i);
+    });
+    expect(screen.getByTestId("ops-clients-ready")).toHaveTextContent(/client-1, client-2/i);
+
+    const armInput = screen.getByLabelText(/Arming Delay \(s\)/i) as HTMLInputElement;
+    expect(armInput.value).toBe("5");
+    fireEvent.change(armInput, { target: { value: "10" } });
+
+    const startBtn = screen.getByRole("button", { name: /^Start$/i });
+    await act(async () => {
+      fireEvent.click(startBtn);
+    });
+    await waitFor(() => {
+      expect(startAdminTest).toHaveBeenCalledTimes(1);
+    });
+    expect(vi.mocked(startAdminTest)).toHaveBeenCalledWith(
+      "valid-admin-token",
+      expect.objectContaining({ arming_delay_sec: 10 })
+    );
   });
 });

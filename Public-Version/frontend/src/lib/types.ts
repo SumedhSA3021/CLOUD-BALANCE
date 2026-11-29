@@ -27,6 +27,8 @@ export interface WorkerSnapshotItem {
   in_flight_cpu_pct: number;
   in_flight_mem_mb: number;
   queue_length?: number;
+  concurrency_limit?: number | null;
+  queue_capacity?: number | null;
 }
 
 export interface Assignment {

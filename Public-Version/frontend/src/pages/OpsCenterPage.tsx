@@ -32,12 +32,14 @@ import {
   ApiError,
   downloadStatsFile,
   fetchLiveDispatchStats,
+  fetchRegisteredClients,
   fetchStatsSummary,
   fetchTestStatus,
   resetStats,
   startAdminTest,
   stopAdminTest,
   type LiveDispatchStatsResponse,
+  type RegisteredClientsResponse,
   type TestStatusResponse,
   type TestSummaryRow,
 } from "../lib/api";
@@ -70,10 +72,16 @@ export const OpsCenterPage: React.FC = () => {
   const [lambdaPerClient, setLambdaPerClient] = useState<number>(3.0);
   const [heavyRatio, setHeavyRatio] = useState<number>(0.3);
   const [seed, setSeed] = useState<number>(42);
+  const [armingDelaySec, setArmingDelaySec] = useState<number>(5);
 
   // Live Test State
   const [testStatus, setTestStatus] = useState<TestStatusResponse>({
     state: "idle",
+  });
+  const [readyClients, setReadyClients] = useState<RegisteredClientsResponse>({
+    count: 0,
+    clients: [],
+    window_sec: 10,
   });
   const [countdown, setCountdown] = useState<number | null>(null);
   const [actionLoading, setActionLoading] = useState<boolean>(false);
@@ -113,6 +121,12 @@ export const OpsCenterPage: React.FC = () => {
       try {
         const statsData = await fetchLiveDispatchStats(token);
         setLiveStats(statsData);
+      } catch (err) {
+        handleAuthError(err);
+      }
+      try {
+        const clientsData = await fetchRegisteredClients(token);
+        setReadyClients(clientsData);
       } catch (err) {
         handleAuthError(err);
       }
@@ -197,6 +211,7 @@ export const OpsCenterPage: React.FC = () => {
     const lam = Number(lambdaPerClient);
     const hr = Number(heavyRatio);
     const sd = Number(seed);
+    const arm = Number(armingDelaySec);
 
     if (!Number.isFinite(dur) || dur <= 0 || dur > 120) {
       setActionMessage(
@@ -220,6 +235,12 @@ export const OpsCenterPage: React.FC = () => {
       setActionMessage("Start Error: Seed must be a valid integer.");
       return;
     }
+    if (!Number.isFinite(arm) || arm < 3 || arm > 30) {
+      setActionMessage(
+        "Start Error: Arming delay must be between 3 and 30 seconds."
+      );
+      return;
+    }
 
     setActionLoading(true);
     setActionMessage(null);
@@ -231,6 +252,7 @@ export const OpsCenterPage: React.FC = () => {
         heavy_ratio: hr,
         seed: Math.trunc(sd),
         load_source: "external",
+        arming_delay_sec: arm,
       });
       setTestStatus(res);
       setLiveStats(null);
@@ -465,6 +487,21 @@ export const OpsCenterPage: React.FC = () => {
                 >
                   Failed: <strong>{testStatus.failed ?? 0}</strong>
                 </span>
+                <span
+                  data-testid="ops-clients-ready"
+                  title={
+                    readyClients.clients.length > 0
+                      ? `Synced clients (last ${readyClients.window_sec}s): ${readyClients.clients.join(", ")}`
+                      : `No synced /client portals polling in the last ${readyClients.window_sec}s`
+                  }
+                  className="px-2.5 py-0.5 rounded-md bg-[#FAF7F2] border border-[#E5DFD3] text-[#57534E]"
+                >
+                  Clients Ready:{" "}
+                  <strong className="text-[#1C1917]">{readyClients.count}</strong>
+                  {readyClients.clients.length > 0
+                    ? ` (${readyClients.clients.join(", ")})`
+                    : ""}
+                </span>
               </div>
             </div>
 
@@ -500,7 +537,7 @@ export const OpsCenterPage: React.FC = () => {
           )}
 
           {/* Compact Parameter Inputs & Start/Stop */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3 items-end">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 items-end">
             <div className="col-span-2 sm:col-span-1 lg:col-span-2">
               <label className="text-[11px] font-medium text-[#57534E] block mb-1">
                 Scheduler
@@ -578,6 +615,26 @@ export const OpsCenterPage: React.FC = () => {
                 disabled={isLocked}
                 value={seed}
                 onChange={(e) => setSeed(Number(e.target.value))}
+                className="w-full min-h-[38px] bg-[#FAF7F2] border border-[#D6CFC2] rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#1C1917] focus:outline-none focus:border-[#0F5C6E] disabled:opacity-60"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="ops-arming-delay"
+                className="text-[11px] font-medium text-[#57534E] block mb-1"
+              >
+                Arming Delay (s)
+              </label>
+              <input
+                id="ops-arming-delay"
+                type="number"
+                min="3"
+                max="30"
+                step="1"
+                disabled={isLocked}
+                value={armingDelaySec}
+                onChange={(e) => setArmingDelaySec(Number(e.target.value))}
                 className="w-full min-h-[38px] bg-[#FAF7F2] border border-[#D6CFC2] rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#1C1917] focus:outline-none focus:border-[#0F5C6E] disabled:opacity-60"
               />
             </div>
