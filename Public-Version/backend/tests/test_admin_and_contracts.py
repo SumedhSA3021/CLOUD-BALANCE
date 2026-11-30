@@ -22,6 +22,7 @@ from app.core.logger import (
     TEST_LOG_COLUMNS,
     TEST_LOG_PATH,
     TEST_SUMMARY_COLUMNS,
+    WORKER_SAMPLES_COLUMNS,
     csv_logger,
     write_test_summary,
 )
@@ -165,7 +166,8 @@ async def test_c1_task_endpoint_and_c3_csv_logging(app_client: httpx.AsyncClient
         reader = csv.DictReader(f)
         assert reader.fieldnames == TEST_LOG_COLUMNS
         assert reader.fieldnames is not None and len(reader.fieldnames) == 22
-        assert len(TEST_SUMMARY_COLUMNS) == 25
+        assert len(TEST_SUMMARY_COLUMNS) == 37
+        assert TEST_SUMMARY_COLUMNS[24] == "milp_fallback_count"
         rows = list(reader)
         assert len(rows) >= 1
 
@@ -460,23 +462,37 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
 
     end_test()
 
-    # Explicit CSV column counts & schema tails (first 19 columns unchanged, 6 breakdown/fallback cols appended)
+    # Explicit CSV column counts & schema tails (first 25 columns unchanged, 12 balance cols appended)
     assert len(TEST_LOG_COLUMNS) == 22
     assert TEST_LOG_COLUMNS[-2:] == ["client_rate", "client_task_type"]
-    assert len(TEST_SUMMARY_COLUMNS) == 25
+    assert len(TEST_SUMMARY_COLUMNS) == 37
     assert TEST_SUMMARY_COLUMNS[:19] == [
         "test_id", "mode", "seed", "duration_s", "lambda_per_client", "heavy_ratio",
         "requests", "failed", "avg_ms", "p50_ms", "p95_ms", "max_ms", "max_queue_ms",
         "throughput_rps", "worker1_busy_ms", "worker2_busy_ms", "worker3_busy_ms",
         "busy_time_stddev", "clients_seen",
     ]
-    assert TEST_SUMMARY_COLUMNS[19:] == [
+    assert TEST_SUMMARY_COLUMNS[19:25] == [
         "ok_count",
         "rejected_503_count",
         "other_failed_count",
         "rejection_rate_pct",
         "goodput_rps",
         "milp_fallback_count",
+    ]
+    assert TEST_SUMMARY_COLUMNS[25:] == [
+        "cpu_stddev_mean",
+        "cpu_peak_max",
+        "cpu_imbalance_mean",
+        "busy_time_cv",
+        "heavy_count_spread",
+        "task_count_spread",
+        "tasks_w1",
+        "tasks_w2",
+        "tasks_w3",
+        "heavy_w1",
+        "heavy_w2",
+        "heavy_w3",
     ]
 
     # Fast mock worker transport so we can exercise full POST /tasks pipeline deterministically
@@ -670,7 +686,7 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
     with open(sum_out, encoding="utf-8") as f:
         s_reader = csv.DictReader(f)
         assert s_reader.fieldnames == TEST_SUMMARY_COLUMNS
-        assert len(s_reader.fieldnames) == 25
+        assert len(s_reader.fieldnames) == 37
         s_rows = list(s_reader)
     assert len(s_rows) == 1
     assert s_rows[0]["clients_seen"] == "3"
@@ -719,7 +735,7 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
 
     with open(mig_sum, encoding="utf-8") as f:
         ms_reader = csv.DictReader(f)
-        assert len(ms_reader.fieldnames or []) == 25
+        assert len(ms_reader.fieldnames or []) == 37
         ms_rows = list(ms_reader)
     assert len(ms_rows) == 2
     assert ms_rows[0]["test_id"] == "legacy-sum-0" and ms_rows[0]["clients_seen"] == ""
@@ -919,7 +935,7 @@ def test_batch2_summary_ok_only_metrics_and_breakdown(tmp_path: Path) -> None:
         with open(summary_path, encoding="utf-8") as f:
             reader = csv.DictReader(f)
             assert reader.fieldnames == TEST_SUMMARY_COLUMNS
-            assert len(reader.fieldnames or []) == 25
+            assert len(reader.fieldnames or []) == 37
 
         # Zero-ok edge case: no division errors, all ok-only latencies 0.0
         for idx in (1, 2):
@@ -1163,3 +1179,207 @@ async def test_batch3_server_time_and_load_client_accepts_armed_or_running(
         )
         assert res_armed["state"] == "armed"
         assert res_armed["test_id"] == "t-arm"
+
+
+def test_phase1_extended_summary_metrics_and_absent_or_legacy_samples(tmp_path: Path) -> None:
+    """Phase 1: compute cpu_*, busy_time_cv, task/heavy counts & spreads from log + samples CSVs."""
+    from app.core.logger import CSVTaskLogger, CSVWorkerSampleLogger
+
+    log_path = tmp_path / "test_log.csv"
+    sum_path = tmp_path / "test_summary.csv"
+    samples_path = tmp_path / "worker_samples.csv"
+
+    assert WORKER_SAMPLES_COLUMNS == [
+        "test_id",
+        "ts",
+        "worker_id",
+        "cpu_pct",
+        "mem_used_mb",
+        "queue_len",
+        "inflight",
+    ]
+
+    # Seed legacy 25-column test_summary.csv to verify append-only non-destructive migration
+    with open(sum_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(TEST_SUMMARY_COLUMNS[:25])
+        w.writerow(["old-tid", "milp", "42", "30", "3.0", "0.5", *(["0"] * 19)])
+
+    tl = CSVTaskLogger(log_path=log_path)
+    try:
+        # Clean set for exact numbers:
+        # w1: 2 heavy ok (150+150=300) + 1 rejected_503; w2: 1 light ok (100); w3: 1 heavy ok (200)
+        tl_rows = [
+            ("worker-1", "heavy", 150.0, "ok"),
+            ("worker-1", "heavy", 150.0, "ok"),
+            ("worker-1", "heavy", 0.0, "rejected_503"),
+            ("worker-2", "light", 100.0, "ok"),
+            ("worker-3", "heavy", 200.0, "ok"),
+        ]
+        for idx, (wid, ttype, ems, st) in enumerate(tl_rows, start=1):
+            tl.log_task(
+                {
+                    "test_id": "tid-ph1",
+                    "mode": "milp",
+                    "seed": 42,
+                    "duration_s": 10.0,
+                    "lambda_per_client": 3.0,
+                    "heavy_ratio": 0.5,
+                    "client_id": "client-1",
+                    "task_id": f"tsk-{idx}",
+                    "task_type": ttype,
+                    "sent_at": "100.0",
+                    "scheduler_used": "ortools_milp",
+                    "dispatch_seq": "none",
+                    "assigned_worker": wid,
+                    "worker_inflight_at_dispatch": 1,
+                    "worker_cpu_pct_at_dispatch": 20.0,
+                    "queue_ms": 1.0,
+                    "exec_ms": ems,
+                    "total_ms": ems + 1.0,
+                    "status": st,
+                    "failover": False,
+                    "client_rate": 3.0,
+                    "client_task_type": ttype,
+                }
+            )
+        tl.flush()
+
+        # Case 1: absent worker_samples.csv -> cpu_* safely default to 0.0 without crashing
+        absent_row = write_test_summary(
+            test_id="tid-ph1",
+            mode="milp",
+            seed=42,
+            duration_s=10.0,
+            lambda_per_client=3.0,
+            heavy_ratio=0.5,
+            log_path=log_path,
+            summary_path=sum_path,
+            samples_path=tmp_path / "missing_samples.csv",
+        )
+        assert absent_row["cpu_stddev_mean"] == 0.0
+        assert absent_row["cpu_peak_max"] == 0.0
+        assert absent_row["cpu_imbalance_mean"] == 0.0
+        assert absent_row["tasks_w1"] == 2
+        assert absent_row["tasks_w2"] == 1
+        assert absent_row["tasks_w3"] == 1
+        assert absent_row["heavy_w1"] == 2
+        assert absent_row["heavy_w2"] == 0
+        assert absent_row["heavy_w3"] == 1
+        assert absent_row["task_count_spread"] == 1
+        assert absent_row["heavy_count_spread"] == 2
+        # busy sums=[300, 100, 200] -> mean=200, pstdev=81.65 -> cv=81.65/200=0.4083
+        assert absent_row["busy_time_stddev"] == 81.65
+        assert absent_row["busy_time_cv"] == pytest.approx(0.4082, abs=1e-3)
+
+        # Case 2: synthetic worker_samples.csv with two 1s ticks:
+        # tick 1000: cpus=[10, 20, 30] -> imb=20, pstdev=8.164966
+        # tick 1001: cpus=[40, 40, 40] -> imb=0, pstdev=0.0
+        # mean imb = 10.0, mean pstdev = 4.0825, peak_max = 40.0
+        sl = CSVWorkerSampleLogger(samples_path=samples_path)
+        try:
+            for ts, cpus in ((1000.0, (10.0, 20.0, 30.0)), (1001.0, (40.0, 40.0, 40.0))):
+                for w_idx, cpu in enumerate(cpus, start=1):
+                    sl.log_sample(
+                        {
+                            "test_id": "tid-ph1",
+                            "ts": ts,
+                            "worker_id": f"worker-{w_idx}",
+                            "cpu_pct": cpu,
+                            "mem_used_mb": 512.0,
+                            "queue_len": 0,
+                            "inflight": 1,
+                        }
+                    )
+            sl.flush()
+        finally:
+            sl.close()
+
+        full_row = write_test_summary(
+            test_id="tid-ph1",
+            mode="milp",
+            seed=42,
+            duration_s=10.0,
+            lambda_per_client=3.0,
+            heavy_ratio=0.5,
+            log_path=log_path,
+            summary_path=sum_path,
+            samples_path=samples_path,
+        )
+        assert full_row["cpu_peak_max"] == 40.0
+        assert full_row["cpu_imbalance_mean"] == pytest.approx(10.0, abs=1e-3)
+        assert full_row["cpu_stddev_mean"] == pytest.approx(4.0825, abs=1e-3)
+    finally:
+        tl.close()
+
+
+@pytest.mark.asyncio
+async def test_phase1_background_sampler_writes_worker_samples_and_downloads() -> None:
+    """Phase 1: RUNNING test samples every 1s to worker_samples.csv and serves ?file=samples."""
+    import asyncio
+
+    from app.api.admin import test_manager
+    from app.core.config import Settings
+    from app.core.logger import WORKER_SAMPLES_PATH
+    from app.models.schemas import Telemetry
+
+    app = create_app(settings=Settings(local_mode=True, seed_demo_workers=False))
+    for w_idx, cpu in ((1, 15.0), (2, 25.0), (3, 35.0)):
+        await app.state.cluster_state.update_telemetry(
+            Telemetry(
+                worker_id=f"worker-{w_idx}",
+                ip_address="127.0.0.1",
+                port=8000 + w_idx,
+                cpu_percent=cpu,
+                memory_total_mb=4096.0,
+                memory_used_mb=512.0 * w_idx,
+                memory_percent=12.5 * w_idx,
+                load_avg_1m=0.2,
+                active_task_count=w_idx - 1,
+                queue_length=0,
+            )
+        )
+
+    orig_arm = test_manager.arming_delay_sec
+    orig_drain = test_manager.drain_timeout_sec
+    test_manager.arming_delay_sec = 0.05
+    test_manager.drain_timeout_sec = 0.2
+    headers = _admin_headers()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://sampler-test"
+        ) as client:
+            start_resp = await client.post(
+                "/admin/test/start",
+                headers=headers,
+                json={"mode": "milp", "duration_s": 0.45, "seed": 77},
+            )
+            assert start_resp.status_code == 200
+            tid = start_resp.json()["test_id"]
+
+            for _ in range(80):
+                if (await client.get("/test/status")).json()["state"] == "idle":
+                    break
+                await asyncio.sleep(0.05)
+            assert (await client.get("/test/status")).json()["state"] == "idle"
+
+            dl_samples = await client.get("/admin/stats/download?file=samples", headers=headers)
+            assert dl_samples.status_code == 200
+            sample_rows = [
+                r for r in csv.DictReader(dl_samples.text.splitlines()) if r.get("test_id") == tid
+            ]
+            assert len(sample_rows) >= 3
+            assert {r["worker_id"] for r in sample_rows} == {"worker-1", "worker-2", "worker-3"}
+            assert WORKER_SAMPLES_PATH.exists()
+
+            dl_sum = await client.get("/admin/stats/summary", headers=headers)
+            assert dl_sum.status_code == 200
+            sum_row = [r for r in dl_sum.json() if r.get("test_id") == tid][-1]
+            assert float(sum_row["cpu_peak_max"]) == pytest.approx(35.0, abs=0.1)
+            assert float(sum_row["cpu_imbalance_mean"]) == pytest.approx(20.0, abs=0.1)
+            assert float(sum_row["cpu_stddev_mean"]) > 8.0
+    finally:
+        test_manager.arming_delay_sec = orig_arm
+        test_manager.drain_timeout_sec = orig_drain
+        await test_manager.stop()
+        end_test()

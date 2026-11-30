@@ -209,6 +209,18 @@ For phone/browser sync tests via `/client` and `/ops`:
 1. Open `http://<CONTROLLER_EXTERNAL_IP>/client` on each client device before clicking **Start** on `/ops`, verifying **Sync with admin test: ON** and confirming all expected `client_id`s appear under **Clients Ready** on `/ops`.
 2. Set **Arming Delay (s)** (`3..30`s, e.g. `10`–`15`s for multi-device demos) so all browsers catch the `armed` window before `start_at`.
 
+### 6.1 Worker Sampling, Summary Columns & Fixed Balance Verdict
+
+- **Per-second worker sampler (`data/worker_samples.csv`)**: While a test is in `RUNNING`, the controller appends `(test_id, ts, worker_id, cpu_pct, mem_used_mb, queue_len, inflight)` every `1.0s` (downloadable via admin-only `GET /admin/stats/download?file=samples`). Because worker telemetry heartbeats update roughly every **1.5s**, real telemetry resolution in `worker_samples.csv` is **~1.5s**. Missing or legacy sample files are handled safely (`cpu_*` metrics default to `0.0`).
+- **Appended summary columns (`data/test_summary.csv`)**: 12 columns are appended after `milp_fallback_count` without removing or reordering existing columns: `cpu_stddev_mean`, `cpu_peak_max`, `cpu_imbalance_mean`, `busy_time_cv`, `heavy_count_spread`, `task_count_spread`, `tasks_w1`, `tasks_w2`, `tasks_w3`, `heavy_w1`, `heavy_w2`, `heavy_w3`.
+- **Per-pair validity gate (`scripts/benchmark_matrix.py`)**: Use `--tasks-per-client N` so each paired MILP and Round Robin run dispatches the exact same deterministic stream. A pair is **VALID** only when `planned_light`, `planned_heavy`, `sent_light`, `sent_heavy`, and `clients_seen` (> 0) match across both modes; invalid pairs are excluded from the balance verdict with reasons printed.
+- **Fixed balance verdict rules**:
+  - **7 primary balance fields (lower wins)**: `cpu_stddev_mean`, `cpu_peak_max`, `cpu_imbalance_mean`, `busy_time_cv`, `heavy_count_spread`, `task_count_spread`, `max_queue_ms`.
+  - **Tie rule**: relative difference `< 2%` (`|MILP - RR| / max(|MILP|, |RR|) < 0.02`) or both values within `1e-6` is a `Tie`.
+  - **Pair & stage verdict**: `'MILP better balanced'` if MILP wins at least `4/7` fields and loses fewer than it wins; `'RR better balanced'` symmetrically; else `'No clear difference'`. Across valid pairs, the runner prints mean + 95% Student-$t$ confidence intervals and per-field pair wins; fewer than `3` valid pairs outputs `'insufficient data'` with no verdict.
+  - **Correlation note**: `cpu_stddev_mean` and `cpu_imbalance_mean` are strongly related, so the 7 fields are **not 7 independent signals**.
+  - **Informational metrics**: `avg_ms`, `p50_ms`, `p95_ms`, `goodput_rps`, `throughput_rps`, `rejected_503_count`, `rejection_rate_pct`, `failed`, and `other_failed_rate_pct` remain in CSV, API, UI, and a separate printed table (`Speed and reliability (informational, not part of balance verdict)`) with the note: *MILP optimizes load balance, not latency.*
+
 ---
 
 ## 7. `WORKER_CONCURRENCY_LIMIT=1` Slow-Worker Toggle & Restore

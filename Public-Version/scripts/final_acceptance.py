@@ -757,16 +757,17 @@ async def _run_acceptance(base_url: str, admin_token: str) -> list[CheckResult]:
     results.append(_check_k_secrets())
 
     # Check L
-    expected_prefix_19 = [
+    expected_prefix_25 = [
         "test_id", "mode", "seed", "duration_s", "lambda_per_client", "heavy_ratio",
         "requests", "failed", "avg_ms", "p50_ms", "p95_ms", "max_ms", "max_queue_ms",
         "throughput_rps", "worker1_busy_ms", "worker2_busy_ms", "worker3_busy_ms",
-        "busy_time_stddev", "clients_seen",
+        "busy_time_stddev", "clients_seen", "ok_count", "rejected_503_count",
+        "other_failed_count", "rejection_rate_pct", "goodput_rps", "milp_fallback_count",
     ]
     l_cols_ok = (len(log_header) == 22 and log_header == TEST_LOG_COLUMNS) and (
-        len(sum_header) == 25
+        len(sum_header) == 37
         and sum_header == TEST_SUMMARY_COLUMNS
-        and sum_header[:19] == expected_prefix_19
+        and sum_header[:25] == expected_prefix_25
     )
     clients_seen_vals = {
         sum_by_id[run.test_id].get("clients_seen") for run in (milp_run, rr_run) if run.test_id in sum_by_id
@@ -814,7 +815,7 @@ async def _run_acceptance(base_url: str, admin_token: str) -> list[CheckResult]:
     results.append(
         CheckResult(
             "L",
-            "CSV 22/25 headers, breakdown/fallback cols, client_rate/type, blank web, no 'None'",
+            "CSV 22/37 headers, breakdown/balance cols, client_rate/type, blank web, no 'None'",
             l_ok,
             f"log_cols={len(log_header)}, summary_cols={len(sum_header)}, breakdown_ok={breakdown_ok}, "
             f"clients_seen={clients_seen_vals}, script_rows_filled={len(script_rows)}({script_fields_ok}), "

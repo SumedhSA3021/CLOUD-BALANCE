@@ -15,6 +15,7 @@ import shutil
 import statistics
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,8 @@ from app.core.config import (
     DEFAULT_TEST_SUMMARY_FILENAME,
     ROOT_DIR,
 )
+
+DEFAULT_WORKER_SAMPLES_FILENAME = "worker_samples.csv"
 
 
 def _resolve_data_dir(raw_dir: str | None = None) -> Path:
@@ -43,6 +46,17 @@ def _resolve_data_dir(raw_dir: str | None = None) -> Path:
 DATA_DIR = _resolve_data_dir()
 TEST_LOG_PATH = DATA_DIR / DEFAULT_TEST_LOG_FILENAME
 TEST_SUMMARY_PATH = DATA_DIR / DEFAULT_TEST_SUMMARY_FILENAME
+WORKER_SAMPLES_PATH = DATA_DIR / DEFAULT_WORKER_SAMPLES_FILENAME
+
+WORKER_SAMPLES_COLUMNS: list[str] = [
+    "test_id",
+    "ts",
+    "worker_id",
+    "cpu_pct",
+    "mem_used_mb",
+    "queue_len",
+    "inflight",
+]
 
 TEST_LOG_COLUMNS: list[str] = [
     "test_id",
@@ -95,7 +109,35 @@ TEST_SUMMARY_COLUMNS: list[str] = [
     "rejection_rate_pct",
     "goodput_rps",
     "milp_fallback_count",
+    "cpu_stddev_mean",
+    "cpu_peak_max",
+    "cpu_imbalance_mean",
+    "busy_time_cv",
+    "heavy_count_spread",
+    "task_count_spread",
+    "tasks_w1",
+    "tasks_w2",
+    "tasks_w3",
+    "heavy_w1",
+    "heavy_w2",
+    "heavy_w3",
 ]
+
+
+def _format_sample_row(row: dict[str, Any]) -> dict[str, str]:
+    """Format worker sample row cleanly for worker_samples.csv output."""
+    return {
+        k: (
+            ""
+            if v is None
+            else f"{v:.3f}"
+            if isinstance(v, float) and k == "ts"
+            else f"{v:.2f}"
+            if isinstance(v, float) and k in ("cpu_pct", "mem_used_mb")
+            else str(v)
+        )
+        for k, v in row.items()
+    }
 
 
 def _format_csv_row(row: dict[str, Any]) -> dict[str, str]:
@@ -156,23 +198,36 @@ def _ensure_csv_header(
     tmp_path.replace(csv_path)
 
 
-class CSVTaskLogger:
-    """Thread-safe, non-blocking single-writer CSV logger for task telemetry."""
+class _AsyncCSVAppender:
+    """Thread-safe, non-blocking queued single-writer CSV appender."""
 
-    def __init__(self, log_path: Path = TEST_LOG_PATH) -> None:
-        self._log_path = log_path
+    def __init__(
+        self,
+        csv_path: Path,
+        columns: list[str],
+        formatter: Callable[[dict[str, Any]], dict[str, str]],
+        thread_name: str,
+        defaults: dict[str, str] | None = None,
+    ) -> None:
+        self._path = csv_path
+        self._columns = columns
+        self._formatter = formatter
+        self._thread_name = thread_name
+        self._defaults = defaults
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=100000)
         self._shutdown_event = threading.Event()
         self._lock = threading.RLock()
         self._ensure_file_header()
 
-        self._thread = threading.Thread(target=self._writer_loop, daemon=True, name="csv-task-logger")
+        self._thread = threading.Thread(
+            target=self._writer_loop, daemon=True, name=self._thread_name
+        )
         self._thread.start()
 
     def _ensure_file_header(self) -> None:
         """Create directory and write or migrate header if missing or outdated."""
         with self._lock:
-            _ensure_csv_header(self._log_path, TEST_LOG_COLUMNS, defaults={"failover": "false"})
+            _ensure_csv_header(self._path, self._columns, defaults=self._defaults)
 
     def _writer_loop(self) -> None:
         """Single-writer consumer draining queue and writing to disk."""
@@ -181,11 +236,9 @@ class CSVTaskLogger:
             try:
                 item = self._queue.get(timeout=0.2)
                 if item is None:
-                    # Sentinel received
                     self._queue.task_done()
                     break
                 batch.append(item)
-                # Drain up to 200 items per disk write
                 while len(batch) < 200:
                     try:
                         next_item = self._queue.get_nowait()
@@ -202,13 +255,15 @@ class CSVTaskLogger:
                 try:
                     with self._lock:
                         self._ensure_file_header()
-                        with open(self._log_path, "a", newline="", encoding="utf-8") as f:
-                            writer = csv.DictWriter(f, fieldnames=TEST_LOG_COLUMNS, extrasaction="ignore")
+                        with open(self._path, "a", newline="", encoding="utf-8") as f:
+                            writer = csv.DictWriter(
+                                f, fieldnames=self._columns, extrasaction="ignore"
+                            )
                             for row in batch:
-                                writer.writerow(_format_csv_row(row))
+                                writer.writerow(self._formatter(row))
                             f.flush()
                 except Exception as err:
-                    print(f"[!] CSV writer error: {err}")
+                    print(f"[!] CSV writer error ({self._thread_name}): {err}")
                 finally:
                     for _ in range(len(batch)):
                         try:
@@ -221,28 +276,59 @@ class CSVTaskLogger:
         """Restart background writer thread if closed previously."""
         if not self._thread.is_alive():
             self._shutdown_event.clear()
-            self._thread = threading.Thread(target=self._writer_loop, daemon=True, name="csv-task-logger")
+            self._thread = threading.Thread(
+                target=self._writer_loop, daemon=True, name=self._thread_name
+            )
             self._thread.start()
 
-    def log_task(self, record: dict[str, Any]) -> None:
-        """Asynchronously enqueue a task log record without slowing down dispatch."""
+    def enqueue(self, record: dict[str, Any]) -> None:
+        """Asynchronously enqueue one CSV record without blocking callers."""
         with self._lock:
             self._ensure_writer_alive()
         try:
             self._queue.put_nowait(record)
         except queue.Full:
-            # Fallback synchronous write under lock rather than dropping records
             with self._lock:
                 self._ensure_file_header()
-                with open(self._log_path, "a", newline="", encoding="utf-8") as f:
-                    writer = csv.DictWriter(f, fieldnames=TEST_LOG_COLUMNS, extrasaction="ignore")
-                    writer.writerow(_format_csv_row(record))
+                with open(self._path, "a", newline="", encoding="utf-8") as f:
+                    writer = csv.DictWriter(
+                        f, fieldnames=self._columns, extrasaction="ignore"
+                    )
+                    writer.writerow(self._formatter(record))
 
     def flush(self, timeout: float = 3.0) -> None:
         """Wait until all queued records are written to disk, with safety timeout."""
         deadline = time.time() + timeout
         while self._queue.unfinished_tasks > 0 and time.time() < deadline:
             time.sleep(0.01)
+
+    def close(self) -> None:
+        """Flush and stop background writer thread."""
+        self._shutdown_event.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+
+class CSVTaskLogger(_AsyncCSVAppender):
+    """Thread-safe, non-blocking single-writer CSV logger for task telemetry."""
+
+    def __init__(self, log_path: Path = TEST_LOG_PATH) -> None:
+        self._log_path = log_path
+        super().__init__(
+            csv_path=log_path,
+            columns=TEST_LOG_COLUMNS,
+            formatter=_format_csv_row,
+            thread_name="csv-task-logger",
+            defaults={"failover": "false"},
+        )
+
+    def log_task(self, record: dict[str, Any]) -> None:
+        """Asynchronously enqueue a task log record without slowing down dispatch."""
+        self.enqueue(record)
 
     def reset_logs(
         self,
@@ -267,19 +353,31 @@ class CSVTaskLogger:
                     writer = csv.writer(f)
                     writer.writerow(cols)
 
-    def close(self) -> None:
-        """Flush and stop background writer thread."""
-        self._shutdown_event.set()
-        try:
-            self._queue.put_nowait(None)
-        except queue.Full:
-            pass
-        if self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+
+class CSVWorkerSampleLogger(_AsyncCSVAppender):
+    """Append-only single-writer CSV logger for per-second worker samples.
+
+    Note: worker telemetry updates roughly every 1.5s, so real telemetry
+    resolution captured in worker_samples.csv is ~1.5s even when sampled every 1s.
+    """
+
+    def __init__(self, samples_path: Path = WORKER_SAMPLES_PATH) -> None:
+        self._samples_path = samples_path
+        super().__init__(
+            csv_path=samples_path,
+            columns=WORKER_SAMPLES_COLUMNS,
+            formatter=_format_sample_row,
+            thread_name="csv-worker-sample-logger",
+        )
+
+    def log_sample(self, record: dict[str, Any]) -> None:
+        """Asynchronously enqueue one worker sample row."""
+        self.enqueue(record)
 
 
-# Module-level singleton
+# Module-level singletons
 csv_logger = CSVTaskLogger()
+sample_logger = CSVWorkerSampleLogger()
 
 
 def log_task_record(
@@ -348,6 +446,61 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def _compute_worker_sample_metrics(
+    test_id: str,
+    samples_path: Path = WORKER_SAMPLES_PATH,
+) -> tuple[float, float, float, set[str]]:
+    """Compute (cpu_stddev_mean, cpu_peak_max, cpu_imbalance_mean, sampled_workers) for test_id."""
+    sample_logger.flush()
+    sample_rows: list[dict[str, str]] = []
+    with sample_logger._lock:
+        if not samples_path.exists() or samples_path.stat().st_size == 0:
+            return 0.0, 0.0, 0.0, set()
+        with open(samples_path, encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fields = set(reader.fieldnames or [])
+            if "test_id" not in fields or "cpu_pct" not in fields:
+                return 0.0, 0.0, 0.0, set()
+            for row in reader:
+                if row.get("test_id") == test_id:
+                    sample_rows.append(row)
+
+    if not sample_rows:
+        return 0.0, 0.0, 0.0, set()
+
+    by_ts: dict[str, list[float]] = {}
+    all_cpus: list[float] = []
+    sampled_workers: set[str] = set()
+    for row in sample_rows:
+        wid = str(row.get("worker_id") or "").strip()
+        if wid:
+            sampled_workers.add(wid)
+        raw_cpu = row.get("cpu_pct")
+        if raw_cpu in (None, ""):
+            continue
+        cpu_val = _safe_float(raw_cpu, -1.0)
+        if cpu_val < 0.0:
+            continue
+        all_cpus.append(cpu_val)
+        ts_key = str(row.get("ts") or "").strip() or "_single"
+        by_ts.setdefault(ts_key, []).append(cpu_val)
+
+    if not all_cpus:
+        return 0.0, 0.0, 0.0, sampled_workers
+
+    per_ts_std: list[float] = []
+    per_ts_imb: list[float] = []
+    for vals in by_ts.values():
+        if len(vals) >= 2:
+            per_ts_std.append(statistics.pstdev(vals))
+            per_ts_imb.append(max(vals) - min(vals))
+
+    cpu_stddev_mean = round(statistics.mean(per_ts_std), 4) if per_ts_std else 0.0
+    cpu_peak_max = round(max(all_cpus), 2)
+    cpu_imbalance_mean = round(statistics.mean(per_ts_imb), 4) if per_ts_imb else 0.0
+    return cpu_stddev_mean, cpu_peak_max, cpu_imbalance_mean, sampled_workers
+
+
 def write_test_summary(
     test_id: str,
     mode: str,
@@ -358,8 +511,9 @@ def write_test_summary(
     log_path: Path = TEST_LOG_PATH,
     summary_path: Path = TEST_SUMMARY_PATH,
     milp_fallback_count: int | None = None,
+    samples_path: Path = WORKER_SAMPLES_PATH,
 ) -> dict[str, Any]:
-    """Read test_log.csv for test_id, compute performance metrics, and append to test_summary.csv."""
+    """Read test_log.csv and worker_samples.csv for test_id, compute metrics, append summary."""
     csv_logger.flush()
 
     matching_rows: list[dict[str, str]] = []
@@ -381,6 +535,36 @@ def write_test_summary(
     failed_count = rejected_503_count + other_failed_count
     rejection_rate_pct = (
         round((rejected_503_count / total_requests) * 100.0, 2) if total_requests > 0 else 0.0
+    )
+
+    heavy_types = ("heavy", "hash", "hashing")
+    tasks_w1 = sum(1 for r in ok_rows if r.get("assigned_worker") == "worker-1")
+    tasks_w2 = sum(1 for r in ok_rows if r.get("assigned_worker") == "worker-2")
+    tasks_w3 = sum(1 for r in ok_rows if r.get("assigned_worker") == "worker-3")
+    heavy_w1 = sum(
+        1
+        for r in ok_rows
+        if r.get("assigned_worker") == "worker-1"
+        and str(r.get("task_type", "")).strip().lower() in heavy_types
+    )
+    heavy_w2 = sum(
+        1
+        for r in ok_rows
+        if r.get("assigned_worker") == "worker-2"
+        and str(r.get("task_type", "")).strip().lower() in heavy_types
+    )
+    heavy_w3 = sum(
+        1
+        for r in ok_rows
+        if r.get("assigned_worker") == "worker-3"
+        and str(r.get("task_type", "")).strip().lower() in heavy_types
+    )
+
+    cpu_stddev_mean, cpu_peak_max, cpu_imbalance_mean, sampled_workers = (
+        _compute_worker_sample_metrics(
+            test_id=test_id,
+            samples_path=samples_path,
+        )
     )
 
     dur = float(duration_s) if float(duration_s) > 0.0 else 1.0
@@ -425,11 +609,53 @@ def write_test_summary(
         )
 
         busy_list = [w1_busy, w2_busy, w3_busy]
-        # Standard deviation of worker busy times (population std dev)
+        # Standard deviation of worker busy times (population std dev across worker-1..3)
         busy_stddev = round(statistics.pstdev(busy_list), 2)
+
+        # Evaluate Phase 1 CV & spreads over active workers (supports 2-worker scaling stages cleanly).
+        observed_workers = sampled_workers | {
+            w for r in matching_rows if (w := str(r.get("assigned_worker", "")).strip())
+        }
+        active_workers = (
+            sorted(observed_workers)
+            if len(observed_workers) >= 2
+            else ["worker-1", "worker-2", "worker-3"]
+        )
+        busy_by_w = {w: 0.0 for w in active_workers}
+        tasks_by_w = {w: 0 for w in active_workers}
+        heavy_by_w = {w: 0 for w in active_workers}
+        for r in ok_rows:
+            w = str(r.get("assigned_worker", "")).strip()
+            if w in busy_by_w:
+                if r.get("exec_ms"):
+                    busy_by_w[w] += _safe_float(r["exec_ms"])
+                tasks_by_w[w] += 1
+                if str(r.get("task_type", "")).strip().lower() in heavy_types:
+                    heavy_by_w[w] += 1
+
+        active_busy = list(busy_by_w.values())
+        active_mean_busy = statistics.mean(active_busy) if active_busy else 0.0
+        busy_time_cv = (
+            round(statistics.pstdev(active_busy) / active_mean_busy, 4)
+            if len(active_busy) >= 2 and active_mean_busy > 0.0
+            else 0.0
+        )
+        active_tasks = list(tasks_by_w.values())
+        active_heavy = list(heavy_by_w.values())
+        task_count_spread = (
+            (max(active_tasks) - min(active_tasks))
+            if ok_count > 0 and len(active_tasks) >= 2
+            else 0
+        )
+        heavy_count_spread = (
+            (max(active_heavy) - min(active_heavy))
+            if ok_count > 0 and len(active_heavy) >= 2
+            else 0
+        )
     else:
         avg_ms = p50_ms = p95_ms = max_ms = max_queue_ms = throughput_rps = goodput_rps = 0.0
-        w1_busy = w2_busy = w3_busy = busy_stddev = 0.0
+        w1_busy = w2_busy = w3_busy = busy_stddev = busy_time_cv = 0.0
+        task_count_spread = heavy_count_spread = 0
 
     clients_seen = len(
         {str(r.get("client_id", "")).strip() for r in matching_rows if str(r.get("client_id", "")).strip()}
@@ -472,9 +698,21 @@ def write_test_summary(
         "rejection_rate_pct": rejection_rate_pct,
         "goodput_rps": goodput_rps,
         "milp_fallback_count": resolved_fb_count,
+        "cpu_stddev_mean": cpu_stddev_mean,
+        "cpu_peak_max": cpu_peak_max,
+        "cpu_imbalance_mean": cpu_imbalance_mean,
+        "busy_time_cv": busy_time_cv,
+        "heavy_count_spread": heavy_count_spread,
+        "task_count_spread": task_count_spread,
+        "tasks_w1": tasks_w1,
+        "tasks_w2": tasks_w2,
+        "tasks_w3": tasks_w3,
+        "heavy_w1": heavy_w1,
+        "heavy_w2": heavy_w2,
+        "heavy_w3": heavy_w3,
     }
 
-    # Append to data/test_summary.csv under lock (migrating legacy 18-col headers if present)
+    # Append to data/test_summary.csv under lock (migrating legacy headers non-destructively)
     with csv_logger._lock:
         _ensure_csv_header(summary_path, TEST_SUMMARY_COLUMNS)
         with open(summary_path, "a", newline="", encoding="utf-8") as f:

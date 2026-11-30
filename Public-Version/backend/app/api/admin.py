@@ -30,8 +30,11 @@ from app.core.logger import (
     TEST_LOG_PATH,
     TEST_SUMMARY_COLUMNS,
     TEST_SUMMARY_PATH,
+    WORKER_SAMPLES_COLUMNS,
+    WORKER_SAMPLES_PATH,
     csv_logger,
     log_task_record,
+    sample_logger,
     write_test_summary,
 )
 from app.core.logging import get_logger
@@ -143,6 +146,7 @@ class ActiveTestManager:
         self.counters: dict[str, int] = {"sent": 0, "ok": 0, "failed": 0}
         self.arming_delay_sec: float = 5.0
         self.drain_timeout_sec: float = 15.0
+        self.sample_interval_sec: float = 1.0
         self.client_ready_window_sec: float = 10.0
         self._ready_clients: dict[str, float] = {}
         self._active_tasks: dict[str, dict[str, Any]] = {}
@@ -152,6 +156,7 @@ class ActiveTestManager:
         self._stop_requested: bool = False
         self._app_state: Any = None
         self._lifecycle_task: asyncio.Task[None] | None = None
+        self._sampler_task: asyncio.Task[None] | None = None
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
 
@@ -404,6 +409,63 @@ class ActiveTestManager:
             await self._finalize_async()
             return self.get_status()
 
+    async def _sample_worker_loop(self, test_id: str, app_state: Any) -> None:
+        """Record per-worker telemetry samples every sample_interval_sec while RUNNING.
+
+        Note: worker heartbeats update roughly every 1.5s, so real telemetry
+        resolution in worker_samples.csv is ~1.5s.
+        """
+        resolved_state = getattr(app_state, "state", app_state) if app_state is not None else None
+        cluster_state = getattr(resolved_state, "cluster_state", None) if resolved_state is not None else None
+        in_flight = getattr(resolved_state, "in_flight_tracker", None) if resolved_state is not None else None
+        if cluster_state is None:
+            return
+
+        interval = max(0.05, float(self.sample_interval_sec))
+        start_mono = time.monotonic()
+        tick = 0
+        while self.state == TestState.RUNNING and self.test_id == test_id:
+            try:
+                workers = await cluster_state.get_active_workers()
+                ts = round(time.time(), 3)
+                for w in workers:
+                    raw_cnt = in_flight.get_count(w.worker_id) if in_flight is not None else 0
+                    res_cnt = (
+                        in_flight.get_worker_in_flight(w.worker_id)[2]
+                        if in_flight is not None and raw_cnt == 0
+                        else 0
+                    )
+                    active_w = int(getattr(w, "active_task_count", 0) or 0)
+                    inflight_val = max(active_w, raw_cnt, res_cnt)
+                    sample_logger.log_sample(
+                        {
+                            "test_id": test_id,
+                            "ts": ts,
+                            "worker_id": w.worker_id,
+                            "cpu_pct": round(float(w.cpu_percent), 2),
+                            "mem_used_mb": round(float(w.memory_used_mb), 2),
+                            "queue_len": max(0, int(getattr(w, "queue_length", 0) or 0)),
+                            "inflight": max(0, inflight_val),
+                        }
+                    )
+            except Exception as exc:
+                logger.warning("worker_sampler_error", test_id=test_id, error=str(exc))
+
+            tick += 1
+            sleep_s = (start_mono + tick * interval) - time.monotonic()
+            await asyncio.sleep(max(0.05, sleep_s) if sleep_s > 0 else interval)
+
+    async def _stop_sampler(self) -> None:
+        sampler = self._sampler_task
+        self._sampler_task = None
+        if sampler and not sampler.done():
+            sampler.cancel()
+            try:
+                await sampler
+            except (asyncio.CancelledError, Exception):
+                pass
+        await asyncio.to_thread(sample_logger.flush)
+
     async def _run_lifecycle(self, app_state: Any) -> None:
         try:
             # 1. Armed -> Wait until start_at
@@ -419,6 +481,11 @@ class ActiveTestManager:
             lam = self.lambda_per_client if self.lambda_per_client is not None else 2.0
             hr = self.heavy_ratio if self.heavy_ratio is not None else 0.2
             sd = self.seed if self.seed is not None else 42
+
+            if self.test_id:
+                self._sampler_task = asyncio.create_task(
+                    self._sample_worker_loop(self.test_id, app_state)
+                )
 
             if self.load_source == "simulator":
                 # Start built-in simulator
@@ -439,12 +506,15 @@ class ActiveTestManager:
             if self.load_source == "simulator":
                 await simulator_manager.stop_spawning()
 
+            await self._stop_sampler()
+
             # 3. Draining: wait up to 15s (configurable) for in-flight tasks; mark leftovers timeout
             await self._drain_inflight_tasks(app_state)
 
         except asyncio.CancelledError:
             pass
         finally:
+            await self._stop_sampler()
             await simulator_manager.stop()
             if not self._stop_requested:
                 await self._finalize_async()
@@ -633,27 +703,37 @@ async def get_stats_summary(
 
 @admin_router.get("/stats/download")
 async def download_stats_summary(
-    file: str = Query(default="summary", description="'summary' or 'log'"),
+    file: str = Query(default="summary", description="'summary', 'log', or 'samples'"),
     exclude_none: bool = Query(
         default=False,
         description="When file='log', exclude unattributed rows with test_id=='none'",
     ),
     _auth: None = Depends(verify_admin_token),
 ) -> Response:
-    """Download data/test_summary.csv or data/test_log.csv."""
+    """Download data/test_summary.csv, data/test_log.csv, or data/worker_samples.csv."""
     await asyncio.to_thread(csv_logger.flush)
-    is_log = file.lower() in ("log", "test_log")
-    if is_log:
+    await asyncio.to_thread(sample_logger.flush)
+    file_norm = file.lower()
+    is_log = file_norm in ("log", "test_log")
+    is_samples = file_norm in ("samples", "worker_samples")
+    if is_samples:
+        target_path = WORKER_SAMPLES_PATH
+        filename = "worker_samples.csv"
+        cols = WORKER_SAMPLES_COLUMNS
+        lock = sample_logger._lock
+    elif is_log:
         target_path = TEST_LOG_PATH
         filename = "test_log.csv"
         cols = TEST_LOG_COLUMNS
+        lock = csv_logger._lock
     else:
         target_path = TEST_SUMMARY_PATH
         filename = "test_summary.csv"
         cols = TEST_SUMMARY_COLUMNS
+        lock = csv_logger._lock
 
-    if not target_path.exists():
-        with csv_logger._lock:
+    with lock:
+        if not target_path.exists():
             target_path.parent.mkdir(parents=True, exist_ok=True)
             with open(target_path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)

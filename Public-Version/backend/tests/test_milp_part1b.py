@@ -256,9 +256,9 @@ def test_p4_fallback_counter_reset_and_summary_column(tmp_path: Path, monkeypatc
     assert get_fallback_call_count() == 0
     end_test()
 
-    # Check 25th column appended at the very end without disturbing first 24 columns
-    assert len(TEST_SUMMARY_COLUMNS) == 25
-    assert TEST_SUMMARY_COLUMNS[-1] == "milp_fallback_count"
+    # Check 25th column stays at index 24 without disturbing first 25 columns (tail cols appended after)
+    assert len(TEST_SUMMARY_COLUMNS) == 37
+    assert TEST_SUMMARY_COLUMNS[24] == "milp_fallback_count"
 
     log_path = tmp_path / "log.csv"
     sum_path = tmp_path / "summary.csv"
