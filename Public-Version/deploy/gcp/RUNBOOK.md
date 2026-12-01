@@ -200,10 +200,10 @@ gcloud compute ssh --tunnel-through-iap --project="$PROJECT" --zone="$ZONE" cb-c
 
 Additional neutral matrix scenarios supported by `scripts/benchmark_matrix.py`:
 - `equal_workers`
-- `near_saturation`
+- `equal_near_saturation`
 - `one_slow_worker`
-- `worker_count_scaling`
-- `duration_scaling`
+- `two_vs_three_workers`
+- `duration_30s_vs_120s`
 
 For phone/browser sync tests via `/client` and `/ops`:
 1. Open `http://<CONTROLLER_EXTERNAL_IP>/client` on each client device before clicking **Start** on `/ops`, verifying **Sync with admin test: ON** and confirming all expected `client_id`s appear under **Clients Ready** on `/ops`.
@@ -220,6 +220,17 @@ For phone/browser sync tests via `/client` and `/ops`:
   - **Pair & stage verdict**: `'MILP better balanced'` if MILP wins at least `4/7` fields and loses fewer than it wins; `'RR better balanced'` symmetrically; else `'No clear difference'`. Across valid pairs, the runner prints mean + 95% Student-$t$ confidence intervals and per-field pair wins; fewer than `3` valid pairs outputs `'insufficient data'` with no verdict.
   - **Correlation note**: `cpu_stddev_mean` and `cpu_imbalance_mean` are strongly related, so the 7 fields are **not 7 independent signals**.
   - **Informational metrics**: `avg_ms`, `p50_ms`, `p95_ms`, `goodput_rps`, `throughput_rps`, `rejected_503_count`, `rejection_rate_pct`, `failed`, and `other_failed_rate_pct` remain in CSV, API, UI, and a separate printed table (`Speed and reliability (informational, not part of balance verdict)`) with the note: *MILP optimizes load balance, not latency.*
+
+### 6.2 Paired Mode (`MILP vs RR`) via `/ops` and `/client`
+
+- **Test-mode selector (`/ops`)**:
+  - **`MILP and RR`** (default): runs a single scheduled test (`POST /admin/test/start`, `load_source="external"`) using real-time external `/client` browsers, writing blank `pair_id`, `pair_index`, `phase_order` columns in `test_summary.csv`.
+  - **`MILP vs RR`** (paired): defaults to the controller's server-side fixed uniform workload (`load_source="simulator"`, 3 virtual clients `sim-1..sim-3`, default `30s` duration, `3.0 req/s/client`, `0.5` heavy ratio, `3` repeats (`1..10`), `20s` cooldown, `alternate` phase order (`milp_first`, `rr_first`, or `alternate`), and `10%` idle-CPU threshold) via `POST /admin/test/paired/start` — no `/client` browser tabs are required. `/ops` displays the expected total runtime and per-phase task count before starting, plus live `Pair X / N · Phase Y / 2` progress during execution.
+- **Exact pair parity & external `/client` isolation**: At arm time the controller creates one `pair_id`, one base seed, and per-pair seeds (`base_seed + pair_index * 100`). Under `load_source="simulator"`, the built-in virtual clients (`sim-1..sim-3`) dispatch the exact same uniformly spaced task sequence, count, and intensity to both MILP and Round Robin phases of each pair. Open `/client` browser tabs pause automatically while `load_source="simulator"` is active (without disabling Sync), and external `POST /tasks` requests are rejected with HTTP `409` to guarantee exact pair parity. (If an explicit `load_source="external"` paired run is started via API, connected `/client` tabs fetch their deterministic per-pair schedule from `GET /test/plan?client_id=...`.)
+- **Inter-phase reset & guarded cooldown**: Between phases, the controller enters `cooldown` (returning HTTP `409` on `POST /tasks` so phases never overlap), resets per-phase state (RR cursor, MILP solver/fallback counters and tie-breaker cursor, in-flight trackers and Redis `inflight:*` keys, live dispatch tracker, `client_stats`, cached worker state), and waits at least `C` seconds **and** until `queue_depth == 0`, `in_flight == 0`, and worker CPU <= idle threshold (bounded by a configurable cooldown timeout).
+- **Appended paired CSV columns (`data/test_summary.csv`)**: 3 columns (`pair_id`, `pair_index`, `phase_order`) are appended at the end of `test_summary.csv` (40 columns total; empty string `""` for single-run rows).
+- **Paired results & clean abort**: `GET /admin/test/paired/results` aggregates completed pairs using the same validity gate and 7-field balance verdict as `scripts/benchmark_matrix.py`. `POST /admin/test/stop` cleanly aborts an active paired run, marks any partial/incomplete pair invalid, and returns the cluster to `idle`.
+- **UI comparison (`/ops` & `/benchmark`)**: `SummaryComparisonPanel` separates **Balance (verdict)** (`Metric | OR-Tools MILP | Round Robin | Better | Difference %`, per-pair `VALID`/`INVALID` badges, verdict badge, correlation note) from **Speed and reliability (informational, not part of balance verdict)**, and includes a `worker_samples.csv` download button.
 
 ---
 
@@ -344,3 +355,24 @@ gcloud compute routers list --project="$PROJECT"
 gcloud compute firewall-rules list --project="$PROJECT" --filter="name~'^cb-'"
 gcloud compute instances list --project="$PROJECT"
 ```
+
+---
+
+## 11. Fresh Provisioning, Security Guardrails & Worker Failover Reference
+
+### Provisioning from Scratch (`infra/gcp/provision.sh`)
+For a brand-new GCP environment (`1` Controller VM `e2-standard-2` behind Nginx + `3` private `--no-address` Worker VMs `e2-medium` behind Cloud NAT):
+1. Export `GCP_PROJECT_ID`, `SUBNET_CIDR`, `ADMIN_SSH_CIDR` (operator `/32`, never `0.0.0.0/0`), and fresh `>= 32`-char `ADMIN_TOKEN` and `WORKER_SECRET`.
+2. Run `bash infra/gcp/provision.sh` (installs Nginx from `deploy/nginx/nginx.conf` and systemd units from `deploy/systemd/`).
+3. Verify each worker over VPC internal IPs via `curl -sf http://<WORKER_INTERNAL_IP>:8001/health` (workers expose `/health`, `/status`, and `/metrics`), then run `scripts/preflight.py` and `scripts/smoke_test.py` before sharing `/client`.
+4. Tear down freshly provisioned resources with `bash infra/gcp/teardown.sh` immediately after review to stop billing.
+
+### Sharing `/client` Safely & Keeping `/ops` Private
+- **Plain-HTTP Token Warning:** Plain HTTP (`:80`) sends `Authorization: Bearer <ADMIN_TOKEN>` and `/ws?token=...` unencrypted. Before signing into `/ops` or `/benchmark` on untrusted networks, terminate TLS (HTTPS / Cloudflare Tunnel) and/or uncomment `# allow <ALLOWED_ADMIN_CIDR>;` / `# deny all;` in `deploy/nginx/nginx.conf` on `/ops`, `/benchmark`, `/admin/`, `/api/v1/control`, `/api/v1/telemetry`, and `/api/v1/benchmark`.
+- **Keep public routes open:** `/`, `/client`, `POST /tasks`, `GET /test/status`, `GET /test/plan`, `GET /healthz`.
+
+### Worker-Down Failover & Automatic Re-Admission
+- **Controller independence:** `cloudbalance-controller.service` runs with `CB_SEED_DEMO_WORKERS="false"` and no systemd dependency on workers.
+- **OR-Tools MILP:** Missing heartbeats expire after `CB_WORKER_TTL_SECONDS` (`10s`) or are evicted immediately on HTTP `ConnectError`/`NetworkError`, routing strictly to live workers.
+- **Round Robin:** Only HTTP connection/network errors trigger eviction and a single cyclic failover (`failover=true` in `test_log.csv`). Worker HTTP `503` (bounded queue full) or `504` timeouts do not evict workers.
+- **Recovery:** Restarting `cloudbalance-worker-executor` + `cloudbalance-worker-agent` automatically re-admits the worker on its next `1.5s` heartbeat without restarting the Controller.

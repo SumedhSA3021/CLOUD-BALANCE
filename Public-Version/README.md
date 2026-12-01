@@ -12,14 +12,13 @@ CLOUD-BALANCE/
 ├── backend/                    # FastAPI Controller (:8000), OR-Tools MILP + RR dispatch, requirements.txt, tests/
 ├── frontend/                   # React 18 + TypeScript + Tailwind SPA (/, /client, /ops, /benchmark)
 ├── worker/                     # Worker FastAPI Executor (:8001-8003), psutil Agent, entrypoint.sh, requirements.txt
-├── deploy/                     # Production VM deployment templates (controller/worker env, nginx, systemd, gcp/README.md)
-├── infra/                      # GCP provisioning/startup/teardown scripts (infra/gcp/*.sh), Docker Nginx & systemd units
+├── deploy/                     # Production VM deployment templates (controller/worker env, nginx, systemd, gcp/RUNBOOK.md)
+├── infra/                      # GCP provisioning/startup/teardown scripts (infra/gcp/*.sh) & Docker Nginx config
 ├── scripts/                    # Launchers (run_local.{ps1,sh}), load_client.py, preflight.py, smoke_test.py,
-│                               # verify_{rr_isolation,milp_inflight,worker_b1}.py, final_acceptance.py
+│                               # verify_{rr_isolation,milp_inflight,worker_b1}.py, final_acceptance.py, benchmark_matrix.py
 ├── traffic/                    # Asynchronous Poisson traffic generator CLI (cb-traffic)
 ├── benchmark/                  # Offline 2-scheduler benchmark suite (run_benchmark.py) & results/
-├── docs/                       # Consolidated documentation: audit/, proof/, project-reports/, drafts/
-├── tests/                      # Root test package initialization (active pytest suite in backend/tests/)
+├── docs/                       # Documentation: proof/ & project-reports/
 ├── .env.example                # Local single-machine environment template
 ├── conftest.py                 # Pytest root configuration
 ├── docker-compose.yml          # Secondary containerized stack (images not built or tested)
@@ -31,18 +30,18 @@ CLOUD-BALANCE/
 
 | Manifest | Role / Consumer | Contents |
 |---|---|---|
-| [backend/pyproject.toml](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/backend/pyproject.toml) | Controller package + `[dev]`, `[bench]` extras | Canonical controller pins + `pytest`, `ruff`, `mypy`, `matplotlib==3.11.2` |
-| [backend/requirements.txt](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/backend/requirements.txt) | Controller VM / `backend/Dockerfile` | Exact pinned copy matching `backend/pyproject.toml` dependencies |
-| [worker/requirements.txt](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/worker/requirements.txt) | Slim Worker VMs / `worker/Dockerfile` | Runtime executor/agent subset (`fastapi`, `uvicorn`, `pydantic`, `numpy`, `psutil`, `httpx`, `structlog`) |
-| [traffic/pyproject.toml](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/traffic/pyproject.toml) | `cb-traffic` CLI client package | Standalone `httpx` + `pydantic` pins matching controller/worker |
-| [frontend/package.json](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/frontend/package.json) | Frontend SPA + Vitest + TypeScript | Caret/exact deps locked cleanly via [frontend/package-lock.json](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/frontend/package-lock.json) |
+| [backend/pyproject.toml](backend/pyproject.toml) | Controller package + `[dev]`, `[bench]` extras | Canonical controller pins + `pytest`, `ruff`, `mypy`, `matplotlib==3.11.2` |
+| [backend/requirements.txt](backend/requirements.txt) | Controller VM / `backend/Dockerfile` | Exact pinned copy matching `backend/pyproject.toml` dependencies |
+| [worker/requirements.txt](worker/requirements.txt) | Slim Worker VMs / `worker/Dockerfile` | Runtime executor/agent subset (`fastapi`, `uvicorn`, `pydantic`, `numpy`, `psutil`, `httpx`, `structlog`) |
+| [traffic/pyproject.toml](traffic/pyproject.toml) | `cb-traffic` CLI client package | Standalone `httpx` + `pydantic` pins matching controller/worker |
+| [frontend/package.json](frontend/package.json) | Frontend SPA + Vitest + TypeScript | Caret/exact deps locked cleanly via [frontend/package-lock.json](frontend/package-lock.json) |
 
 ### Runtime Prerequisites & Verification Status
 
 | Area | Local Verified Reality | Important Notes |
 |---|---|---|
 | **Python** | Verified locally on **Python `3.14` (`3.14.7`)** | `requires-python = ">=3.11"`, CI/image targets `3.11` / `3.12`. **Python `3.11 / 3.12` pins are NOT verified locally** and are checked on GCP VMs via `pip check`. |
-| **Node.js / npm** | Verified locally on `>= 20` (`v24.11.1` / `npm 11.6.2`) | Frontend dependencies pinned in [frontend/package-lock.json](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/frontend/package-lock.json); pre-built bundle at `frontend/dist/`. |
+| **Node.js / npm** | Verified locally on `>= 20` (`v24.11.1` / `npm 11.6.2`) | Frontend dependencies pinned in [frontend/package-lock.json](frontend/package-lock.json); pre-built bundle at `frontend/dist/`. |
 | **Runtime Mode** | **`CB_LOCAL_MODE="true"` + 1 uvicorn process (`--workers 1`)** | Uses in-memory TTL store (`10s` TTL) + SQLite fallback. **Real Redis + MongoDB (`CB_LOCAL_MODE="false"`) is optional and UNVERIFIED end-to-end.** |
 | **Docker Compose** | **secondary, images not built or tested** | Compose/Dockerfiles (`docker-compose.yml`, `*/Dockerfile`, `worker/entrypoint.sh`, `infra/nginx/nginx.conf`) are secondary to the native systemd + Nginx GCP path. |
 | **GCP Scripts** | Statically checked (`bash -n`, grep, route/CLI checks) | **`infra/gcp/*.sh` have never been executed against real GCP** during local verification. |
@@ -110,11 +109,11 @@ CLOUD-BALANCE/
 All frontend API requests use relative URLs (`""`) and WebSockets derive `ws://` / `wss://` automatically from `window.location`, requiring zero frontend code edits across tunnels or reverse proxies.
 
 > [!WARNING]
-> **Plain-HTTP Token Security:** Plain HTTP (`:80`) sends `Authorization: Bearer <ADMIN_TOKEN>` and `/ws?token=...` unencrypted. Always terminate TLS (e.g., Cloudflare Tunnel / HTTPS) and/or enable the Nginx `ALLOWED_ADMIN_CIDR` allowlist in [deploy/nginx/nginx.conf](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/deploy/nginx/nginx.conf) before logging into `/ops` or `/benchmark`.
+> **Plain-HTTP Token Security:** Plain HTTP (`:80`) sends `Authorization: Bearer <ADMIN_TOKEN>` and `/ws?token=...` unencrypted. Always terminate TLS (e.g., Cloudflare Tunnel / HTTPS) and/or enable the Nginx `ALLOWED_ADMIN_CIDR` allowlist in [deploy/nginx/nginx.conf](deploy/nginx/nginx.conf) before logging into `/ops` or `/benchmark`.
 
 ### Option A: Primary Cloud Deployment (GCP Compute Engine + Nginx + Systemd)
 
-See the complete step-by-step runbook in **[deploy/gcp/README.md](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/deploy/gcp/README.md)** (prerequisites, `ADMIN_TOKEN`/`WORKER_SECRET` generation with no defaults, 4 firewall rules isolating `:8000` & `:8001` inside the VPC, reading IPs via `gcloud compute instances list`, pre-share `preflight.py` + `smoke_test.py` from the Controller VM, `/client` public vs `/ops` private setup, worker-down failover behavior, rollback, and mandatory `teardown.sh` cleanup):
+See the complete step-by-step runbook in **[deploy/gcp/RUNBOOK.md](deploy/gcp/RUNBOOK.md)** (deployment packaging, `ADMIN_TOKEN`/`WORKER_SECRET` security, VPC firewall isolation of `:8000` & `:8001`, pre-share `preflight.py` + `smoke_test.py` from the Controller VM, `/client` public vs `/ops` private setup, ABBA & paired `MILP vs RR` benchmarking, worker-down failover behavior, and teardown cleanup):
 
 1. Set `GCP_PROJECT_ID`, `SUBNET_CIDR`, `ADMIN_SSH_CIDR` (never `0.0.0.0/0`), `ADMIN_TOKEN`, and `WORKER_SECRET` (>= 32 chars each).
 2. Provision 1 Controller VM (`<CONTROLLER_STATIC_EXTERNAL_IP>` + `<CONTROLLER_INTERNAL_IP>`) and 3 private `--no-address` Worker VMs behind Cloud Router + NAT:
@@ -145,7 +144,7 @@ See the complete step-by-step runbook in **[deploy/gcp/README.md](file:///c:/Use
 
 ## Environment Configuration Reference
 
-Every runtime variable read by `Settings` ([backend/app/core/config.py](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/backend/app/core/config.py)) is listed below (matching `.env.example` and [deploy/controller.env.example](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/deploy/controller.env.example)):
+Every runtime variable read by `Settings` ([backend/app/core/config.py](backend/app/core/config.py)) is listed below (matching `.env.example` and [deploy/controller.env.example](deploy/controller.env.example)):
 
 | Variable | Accepted Alias(es) | Default | Purpose |
 |---|---|---|---|
@@ -180,7 +179,7 @@ Every runtime variable read by `Settings` ([backend/app/core/config.py](file:///
 | `CB_DEFAULT_SCHEDULER` | `DEFAULT_SCHEDULER` | `ortools_milp` | Default active scheduler mode (`ortools_milp` or `round_robin`) |
 | `CB_SEED_DEMO_WORKERS` | `SEED_DEMO_WORKERS` | `true` | Seed virtual demo workers locally (`MUST be false` on GCP/Docker production) |
 
-**Worker Node Template ([deploy/worker.env.example](file:///c:/Users/sumed/Desktop/CLOUD%20BALANCE/deploy/worker.env.example))**:
+**Worker Node Template ([deploy/worker.env.example](deploy/worker.env.example))**:
 - `WORKER_SECRET` (required, matches Controller), `WORKER_ID`, `WORKER_IP`, `WORKER_PORT` (`8001`), `CONTROLLER_URL` (`http://<CONTROLLER_INTERNAL_IP>:8000`)
 - `WORKER_ENABLE_AGENT` (`false` when systemd runs dedicated `cloudbalance-worker-agent.service`), `WORKER_TELEMETRY_INTERVAL` (`1.5`), `WORKER_CONCURRENCY_LIMIT` (`2`), `WORKER_QUEUE_CAPACITY` (`4`), `WORKER_TASK_TIMEOUT_SEC` (`10.0`), `MAX_PAYLOAD_BYTES` (`65536`), `HEAVY_TASK_ITERATIONS` (`180000`), `WORKER_TOTAL_MEM_MB` (`4096.0`), `WORKER_BASE_CPU_PCT` (`8.0`), `WORKER_BASE_MEM_MB` (`420.0`), `WORKER_TIME_SCALE` (`0.15`), `WORKER_MAX_PHYSICAL_DIM` (`350`).
 

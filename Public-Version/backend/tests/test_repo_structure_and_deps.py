@@ -52,20 +52,29 @@ def test_shared_package_versions_consistent_across_controller_worker_and_traffic
 
 
 def test_consolidated_directory_layout_preserved() -> None:
-    """Confirm docs consolidation and single scripts/ directory are intact with zero lost files."""
+    """Confirm clean directory layout with redundant drafts/audit/systemd duplicates removed."""
     for expected in (
-        "docs/audit/FINAL_STRUCTURE_REPORT.md",
-        "docs/audit/STRUCTURE_AUDIT.md",
         "docs/proof/PROOF_REPORT.md",
         "docs/project-reports/CHANGES_AND_UPGRADE_TASK_SHEET.md",
         "docs/project-reports/CloudBalance_Team_Workflow.html",
-        "docs/drafts/00_Project_Introduction_And_Backend_API_Architecture.md",
         "scripts/load_client.py",
         "scripts/preflight.py",
         "deploy/controller.env.example",
+        "deploy/gcp/RUNBOOK.md",
+        "deploy/systemd/cloudbalance-controller.service",
         "infra/gcp/provision.sh",
     ):
         assert (ROOT_DIR / expected).exists(), f"Missing consolidated file: {expected}"
 
-    for stale in ("audit", "proof", "tools", "Local-Version", "Public-Version"):
-        assert not (ROOT_DIR / stale).exists(), f"Stale root directory should not exist: {stale}"
+    for stale in (
+        "audit",
+        "proof",
+        "tools",
+        "Local-Version",
+        "Public-Version",
+        "docs/drafts",
+        "docs/audit",
+        "infra/systemd",
+        "deploy/gcp/README.md",
+    ):
+        assert not (ROOT_DIR / stale).exists(), f"Stale/redundant path should not exist: {stale}"
