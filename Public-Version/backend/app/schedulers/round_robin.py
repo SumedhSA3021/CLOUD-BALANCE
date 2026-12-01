@@ -1,4 +1,8 @@
-"""Round Robin Baseline Scheduler."""
+"""Round Robin Baseline Scheduler (used by offline benchmark replay and unit tests).
+
+Live HTTP task dispatch in `app/api/tasks.py` implements Round Robin inline via
+atomic `redis_client.incr("rr_counter")` to guarantee strict isolation from MILP.
+"""
 
 from __future__ import annotations
 

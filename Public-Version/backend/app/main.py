@@ -22,6 +22,7 @@ from app.core.mongo_client import DualMongoClient
 from app.core.redis_client import DualRedisClient
 from app.core.security import ClientRateLimiter, verify_admin_token
 from app.schedulers.base import InFlightTracker
+from app.schedulers.feedback import WorkerFeedbackTracker
 from app.schedulers.ortools_milp import ORToolsMILPScheduler
 from app.services.broadcaster import WebSocketBroadcaster
 from app.services.client_stats import ClientStatsService
@@ -50,11 +51,13 @@ def create_app(
         force_sqlite=cfg.local_mode,
     )
     in_flight_tracker = InFlightTracker()
+    worker_feedback = WorkerFeedbackTracker()
     milp_scheduler = ORToolsMILPScheduler(
         time_limit_ms=cfg.solver_time_limit_ms,
         cpu_cap_pct=cfg.cpu_cap_pct,
         mem_cap_pct=cfg.mem_cap_pct,
         in_flight_tracker=in_flight_tracker,
+        feedback_tracker=worker_feedback,
     )
     milp_dispatch_lock = asyncio.Lock()
     cluster_state = ClusterStateService(
@@ -62,6 +65,7 @@ def create_app(
         in_flight_tracker=in_flight_tracker,
         ttl_seconds=cfg.worker_ttl_seconds,
         worker_urls=cfg.worker_urls,
+        feedback_tracker=worker_feedback,
     )
     client_stats = ClientStatsService(window_sec=10.0)
     history = HistoryService(mongo_client=mongo_client, redis_client=redis_client)
@@ -77,9 +81,17 @@ def create_app(
         client_stats=client_stats,
         interval_sec=cfg.ws_broadcast_interval_sec,
     )
+    bg_tasks: set[asyncio.Task[Any]] = set()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        owned_http_client: httpx.AsyncClient | None = None
+        if _app.state.worker_http_client is None:
+            owned_http_client = httpx.AsyncClient(
+                timeout=cfg.dispatch_timeout_sec,
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=30),
+            )
+            _app.state.worker_http_client = owned_http_client
         await redis_client.connect()
         await mongo_client.connect()
         await scheduler_state.start()
@@ -87,7 +99,16 @@ def create_app(
         try:
             yield
         finally:
+            if bg_tasks:
+                _done, pending = await asyncio.wait(list(bg_tasks), timeout=2.0)
+                for pt in pending:
+                    pt.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             csv_logger.flush()
+            if owned_http_client is not None:
+                await owned_http_client.aclose()
+                _app.state.worker_http_client = None
             contract_client = getattr(_app.state, "contract_http_client", None)
             if contract_client is not None:
                 await contract_client.aclose()
@@ -107,8 +128,10 @@ def create_app(
     application.state.redis_client = redis_client
     application.state.mongo_client = mongo_client
     application.state.in_flight_tracker = in_flight_tracker
+    application.state.worker_feedback = worker_feedback
     application.state.milp_scheduler = milp_scheduler
     application.state.milp_dispatch_lock = milp_dispatch_lock
+    application.state.bg_tasks = bg_tasks
     application.state.rate_limiter = ClientRateLimiter(limit_per_min=cfg.rate_limit_per_min)
     application.state.cluster_state = cluster_state
     application.state.client_stats = client_stats

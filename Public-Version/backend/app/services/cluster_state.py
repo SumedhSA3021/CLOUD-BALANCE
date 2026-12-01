@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -10,6 +11,7 @@ from app.core.logging import get_logger
 from app.core.redis_client import DualRedisClient
 from app.models.schemas import Telemetry, WorkerSnapshotItem
 from app.schedulers.base import InFlightTracker
+from app.schedulers.feedback import WorkerFeedbackTracker
 
 logger = get_logger("service.cluster_state")
 
@@ -30,12 +32,22 @@ class ClusterStateService:
         in_flight_tracker: InFlightTracker,
         ttl_seconds: int = 10,
         worker_urls: Sequence[str] | str | None = None,
+        feedback_tracker: WorkerFeedbackTracker | None = None,
     ) -> None:
         self._redis = redis_client
         self._in_flight = in_flight_tracker
+        self._feedback = feedback_tracker
         self._ttl_seconds = ttl_seconds
         self._endpoints = parse_worker_endpoints(worker_urls)
         self._killed_workers: set[str] = set()
+        self._local_cache: dict[str, tuple[Telemetry, float]] = {}
+        self._full_cache_until: float = 0.0
+
+    def _prune_local_cache(self, now_mono: float | None = None) -> None:
+        now = now_mono if now_mono is not None else time.monotonic()
+        expired = [wid for wid, (_, exp) in self._local_cache.items() if exp <= now]
+        for wid in expired:
+            self._local_cache.pop(wid, None)
 
     @staticmethod
     def worker_key(worker_id: str) -> str:
@@ -51,7 +63,16 @@ class ClusterStateService:
             return False
 
         # Stamp controller receive time so in-flight comparisons are immune to worker VM clock skew.
-        self._in_flight.record_heartbeat(telemetry.worker_id)
+        now_mono = self._in_flight.record_heartbeat(telemetry.worker_id)
+        self._prune_local_cache(now_mono)
+        self._local_cache[telemetry.worker_id] = (telemetry, now_mono + float(self._ttl_seconds))
+
+        if self._feedback is not None:
+            self._feedback.clear_backpressure_if_headroom(
+                telemetry.worker_id,
+                queue_length=int(getattr(telemetry, "queue_length", 0) or 0),
+                queue_capacity=getattr(telemetry, "queue_capacity", None),
+            )
 
         if telemetry.active_task_count > 0:
             self._in_flight.release_worker(telemetry.worker_id)
@@ -62,7 +83,23 @@ class ClusterStateService:
         return True
 
     async def get_active_workers(self) -> list[Telemetry]:
-        """Read all non-expired `cluster:worker:*` keys from Redis, sorted by worker_id."""
+        """Read all non-expired `cluster:worker:*` entries, using local TTL cache on remote Redis."""
+        now_mono = time.monotonic()
+        if not getattr(self._redis, "_using_memory", True):
+            self._prune_local_cache(now_mono)
+            expected_ids = {ep.worker_id for ep in self._endpoints} - self._killed_workers
+            cache_complete = now_mono < self._full_cache_until or (
+                bool(expected_ids) and expected_ids.issubset(self._local_cache.keys())
+            )
+            if self._local_cache and cache_complete:
+                cached = [
+                    t
+                    for wid, (t, _) in self._local_cache.items()
+                    if wid not in self._killed_workers
+                ]
+                cached.sort(key=lambda w: w.worker_id)
+                return cached
+
         keys = await self._redis.keys(f"{WORKER_KEY_PREFIX}*")
         workers: list[Telemetry] = []
         for key in sorted(keys):
@@ -73,13 +110,25 @@ class ClusterStateService:
                 t = Telemetry.model_validate_json(raw)
                 if t.worker_id not in self._killed_workers:
                     workers.append(t)
+                    if not getattr(self._redis, "_using_memory", True):
+                        self._local_cache[t.worker_id] = (t, now_mono + float(self._ttl_seconds))
             except Exception as exc:
                 logger.warning("invalid_worker_telemetry_json", key=key, error=str(exc))
+        if not getattr(self._redis, "_using_memory", True):
+            self._full_cache_until = now_mono + float(self._ttl_seconds)
         workers.sort(key=lambda w: w.worker_id)
         return workers
 
     async def get_worker(self, worker_id: str) -> Telemetry | None:
         """Fetch telemetry for a specific worker by ID."""
+        if worker_id in self._killed_workers:
+            return None
+        if not getattr(self._redis, "_using_memory", True):
+            self._prune_local_cache()
+            entry = self._local_cache.get(worker_id)
+            if entry is not None:
+                return entry[0]
+
         raw = await self._redis.get(self.worker_key(worker_id))
         if not raw:
             return None
@@ -109,13 +158,15 @@ class ClusterStateService:
         return snapshots
 
     async def evict_worker(self, worker_id: str) -> None:
-        """Immediately remove a failed worker's key from Redis for instant failover."""
+        """Immediately remove a failed worker's key from Redis and local cache for instant failover."""
+        self._local_cache.pop(worker_id, None)
         await self._redis.delete(self.worker_key(worker_id))
         logger.warning("worker_evicted_from_cluster", worker_id=worker_id)
 
     async def kill_worker(self, worker_id: str) -> None:
-        """Simulate killing a worker VM: evict from Redis and block heartbeats until revived."""
+        """Simulate killing a worker VM: evict from Redis/cache and block heartbeats until revived."""
         self._killed_workers.add(worker_id)
+        self._local_cache.pop(worker_id, None)
         await self.evict_worker(worker_id)
         logger.warning("worker_simulated_kill", worker_id=worker_id)
 
@@ -128,6 +179,30 @@ class ClusterStateService:
     def killed_workers(self) -> set[str]:
         """Return set of worker IDs currently simulated as dead."""
         return set(self._killed_workers)
+
+    async def reset_cached_phase_state(self) -> None:
+        """Reset cached in-flight reservations, feedback, and stale queue/active counters between phases."""
+        self._in_flight.clear()
+        if self._feedback is not None:
+            self._feedback.reset()
+        workers = await self.get_active_workers()
+        if workers and all(w.ip_address == "virtual" for w in workers):
+            for idx, w in enumerate(workers):
+                cpu, mem_total, mem_used, mem_pct, load_1m = _VIRTUAL_PROFILES[idx % len(_VIRTUAL_PROFILES)]
+                await self.update_telemetry(
+                    w.model_copy(
+                        update={
+                            "timestamp": datetime.now(UTC),
+                            "cpu_percent": cpu,
+                            "memory_total_mb": mem_total,
+                            "memory_used_mb": mem_used,
+                            "memory_percent": mem_pct,
+                            "load_avg_1m": load_1m,
+                            "active_task_count": 0,
+                            "queue_length": 0,
+                        }
+                    )
+                )
 
     async def seed_virtual_workers_if_empty(self, force_missing: bool = False) -> list[Telemetry]:
         """Seed 3 virtual workers with distinct profiles when running in standalone local mode."""

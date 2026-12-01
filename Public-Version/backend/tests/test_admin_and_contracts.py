@@ -166,7 +166,7 @@ async def test_c1_task_endpoint_and_c3_csv_logging(app_client: httpx.AsyncClient
         reader = csv.DictReader(f)
         assert reader.fieldnames == TEST_LOG_COLUMNS
         assert reader.fieldnames is not None and len(reader.fieldnames) == 22
-        assert len(TEST_SUMMARY_COLUMNS) == 37
+        assert len(TEST_SUMMARY_COLUMNS) == 40
         assert TEST_SUMMARY_COLUMNS[24] == "milp_fallback_count"
         rows = list(reader)
         assert len(rows) >= 1
@@ -465,7 +465,7 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
     # Explicit CSV column counts & schema tails (first 25 columns unchanged, 12 balance cols appended)
     assert len(TEST_LOG_COLUMNS) == 22
     assert TEST_LOG_COLUMNS[-2:] == ["client_rate", "client_task_type"]
-    assert len(TEST_SUMMARY_COLUMNS) == 37
+    assert len(TEST_SUMMARY_COLUMNS) == 40
     assert TEST_SUMMARY_COLUMNS[:19] == [
         "test_id", "mode", "seed", "duration_s", "lambda_per_client", "heavy_ratio",
         "requests", "failed", "avg_ms", "p50_ms", "p95_ms", "max_ms", "max_queue_ms",
@@ -480,7 +480,7 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
         "goodput_rps",
         "milp_fallback_count",
     ]
-    assert TEST_SUMMARY_COLUMNS[25:] == [
+    assert TEST_SUMMARY_COLUMNS[25:37] == [
         "cpu_stddev_mean",
         "cpu_peak_max",
         "cpu_imbalance_mean",
@@ -494,6 +494,7 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
         "heavy_w2",
         "heavy_w3",
     ]
+    assert TEST_SUMMARY_COLUMNS[37:] == ["pair_id", "pair_index", "phase_order"]
 
     # Fast mock worker transport so we can exercise full POST /tasks pipeline deterministically
     class FastWorkerTransport(httpx.AsyncBaseTransport):
@@ -686,7 +687,7 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
     with open(sum_out, encoding="utf-8") as f:
         s_reader = csv.DictReader(f)
         assert s_reader.fieldnames == TEST_SUMMARY_COLUMNS
-        assert len(s_reader.fieldnames) == 37
+        assert len(s_reader.fieldnames) == 40
         s_rows = list(s_reader)
     assert len(s_rows) == 1
     assert s_rows[0]["clients_seen"] == "3"
@@ -735,7 +736,7 @@ async def test_phase3_client_fields_validation_migration_rate_limit_and_regressi
 
     with open(mig_sum, encoding="utf-8") as f:
         ms_reader = csv.DictReader(f)
-        assert len(ms_reader.fieldnames or []) == 37
+        assert len(ms_reader.fieldnames or []) == 40
         ms_rows = list(ms_reader)
     assert len(ms_rows) == 2
     assert ms_rows[0]["test_id"] == "legacy-sum-0" and ms_rows[0]["clients_seen"] == ""
@@ -935,7 +936,7 @@ def test_batch2_summary_ok_only_metrics_and_breakdown(tmp_path: Path) -> None:
         with open(summary_path, encoding="utf-8") as f:
             reader = csv.DictReader(f)
             assert reader.fieldnames == TEST_SUMMARY_COLUMNS
-            assert len(reader.fieldnames or []) == 37
+            assert len(reader.fieldnames or []) == 40
 
         # Zero-ok edge case: no division errors, all ok-only latencies 0.0
         for idx in (1, 2):

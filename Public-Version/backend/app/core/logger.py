@@ -121,6 +121,10 @@ TEST_SUMMARY_COLUMNS: list[str] = [
     "heavy_w1",
     "heavy_w2",
     "heavy_w3",
+    # Phase 2 paired metadata columns appended at end (never reorder existing columns above).
+    "pair_id",
+    "pair_index",
+    "phase_order",
 ]
 
 
@@ -512,6 +516,9 @@ def write_test_summary(
     summary_path: Path = TEST_SUMMARY_PATH,
     milp_fallback_count: int | None = None,
     samples_path: Path = WORKER_SAMPLES_PATH,
+    pair_id: str = "",
+    pair_index: int | str = "",
+    phase_order: str = "",
 ) -> dict[str, Any]:
     """Read test_log.csv and worker_samples.csv for test_id, compute metrics, append summary."""
     csv_logger.flush()
@@ -710,6 +717,9 @@ def write_test_summary(
         "heavy_w1": heavy_w1,
         "heavy_w2": heavy_w2,
         "heavy_w3": heavy_w3,
+        "pair_id": "" if pair_id is None else str(pair_id),
+        "pair_index": "" if pair_index is None or pair_index == "" else str(pair_index),
+        "phase_order": "" if phase_order is None else str(phase_order),
     }
 
     # Append to data/test_summary.csv under lock (migrating legacy headers non-destructively)

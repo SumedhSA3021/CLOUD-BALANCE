@@ -68,6 +68,11 @@ class InFlightTracker:
             self._last_heartbeat_mono[worker_id] = recv_mono
         return recv_mono
 
+    def get_last_heartbeat_mono(self, worker_id: str) -> float | None:
+        """Return the controller monotonic receive timestamp of the latest heartbeat, if any."""
+        with self._lock:
+            return self._last_heartbeat_mono.get(worker_id)
+
     def increment(
         self,
         worker_id: str,
@@ -260,6 +265,17 @@ class InFlightTracker:
         now = now_mono if now_mono is not None else time.monotonic()
         with self._lock:
             self._prune(now)
+            ctrl_cnt = max(0, self._worker_counts.get(worker_id, 0))
+            if ctrl_cnt > 0:
+                loads = self._active_loads.get(worker_id, [])
+                cpu_sum = sum(e[1] if e[5] else 15.0 for e in loads)
+                mem_sum = sum(e[2] if e[5] else 128.0 for e in loads)
+                extra = max(0, ctrl_cnt - len(loads))
+                if extra > 0:
+                    cpu_sum += float(extra) * 15.0
+                    mem_sum += float(extra) * 128.0
+                return round(cpu_sum, 3), round(mem_sum, 3), ctrl_cnt
+
             cpu_sum = 0.0
             mem_sum = 0.0
             count = 0

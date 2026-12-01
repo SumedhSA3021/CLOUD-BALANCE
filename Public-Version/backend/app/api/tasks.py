@@ -6,6 +6,7 @@ import asyncio
 import math
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
@@ -186,9 +187,57 @@ def _get_milp_scheduler(app_state: Any, in_flight: Any) -> Any:
         return sched
     from app.schedulers.ortools_milp import ORToolsMILPScheduler
 
-    sched = ORToolsMILPScheduler(in_flight_tracker=in_flight)
+    sched = ORToolsMILPScheduler(
+        in_flight_tracker=in_flight,
+        feedback_tracker=getattr(app_state, "worker_feedback", None),
+    )
     app_state.milp_scheduler = sched
     return sched
+
+
+_MAX_BG_TASKS: int = 512
+
+
+async def _mirror_redis_inflight(
+    app_state: Any,
+    redis_client: DualRedisClient,
+    worker_id: str,
+    delta: int,
+    in_flight: Any = None,
+) -> None:
+    """Mirror in-flight counters to Redis; use authoritative count off critical path on remote Redis."""
+    if getattr(redis_client, "_using_memory", True):
+        try:
+            if delta > 0:
+                await redis_client.incr(f"inflight:{worker_id}")
+                await redis_client.incr(f"cluster:inflight:{worker_id}")
+            else:
+                await redis_client.decr(f"inflight:{worker_id}")
+                await redis_client.decr(f"cluster:inflight:{worker_id}")
+        except Exception as exc:
+            logger.warning("redis_inflight_mirror_error", worker_id=worker_id, error=str(exc))
+        return
+
+    bg_tasks: set[asyncio.Task[Any]] | None = getattr(app_state, "bg_tasks", None)
+    if bg_tasks is None:
+        bg_tasks = set()
+        app_state.bg_tasks = bg_tasks
+    if len(bg_tasks) >= _MAX_BG_TASKS:
+        return
+
+    # Write authoritative current count via SET instead of unordered INCR/DECR deltas
+    auth_val = str(in_flight.get_count(worker_id)) if in_flight is not None else "0"
+
+    async def _apply_set() -> None:
+        try:
+            await redis_client.set(f"inflight:{worker_id}", auth_val)
+            await redis_client.set(f"cluster:inflight:{worker_id}", auth_val)
+        except Exception as exc:
+            logger.warning("redis_inflight_mirror_error", worker_id=worker_id, error=str(exc))
+
+    bg = asyncio.create_task(_apply_set())
+    bg_tasks.add(bg)
+    bg.add_done_callback(bg_tasks.discard)
 
 
 def _get_milp_dispatch_lock(app_state: Any) -> asyncio.Lock:
@@ -228,6 +277,9 @@ async def _enforce_max_payload_size(request: Request) -> None:
 async def execute_task_contract(
     req: TaskContractRequest,
     request: Request,
+    *,
+    internal_sim: bool = False,
+    on_registered: Callable[[], None] | None = None,
 ) -> TaskContractResponse:
     """Execute C1 task contract: schedule, forward to worker, log to CSV, and return timings."""
     start_mono = time.monotonic()
@@ -252,14 +304,28 @@ async def execute_task_contract(
 
     from app.api.admin import TestState, test_manager
 
-    if test_manager.state == TestState.DRAINING:
+    if test_manager.state in (TestState.DRAINING, TestState.COOLDOWN):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Test is draining in-flight tasks; new tasks rejected until idle",
+            detail=(
+                "Test is in cooldown between phases; new tasks rejected until next phase or idle"
+                if test_manager.state == TestState.COOLDOWN
+                else "Test is draining in-flight tasks; new tasks rejected until idle"
+            ),
+        )
+
+    if (
+        not internal_sim
+        and test_manager.state != TestState.IDLE
+        and test_manager.load_source == "simulator"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Active test uses server-side fixed workload; external tasks paused until idle",
         )
 
     rate_limiter: Any = getattr(app_state, "rate_limiter", None)
-    if rate_limiter is not None:
+    if rate_limiter is not None and not internal_sim:
         rate_limiter.check_and_record(req.client_id, test_active=is_test_running())
 
     task_id = f"tsk-{uuid.uuid4().hex[:10]}"
@@ -326,7 +392,9 @@ async def execute_task_contract(
         milp_sched = _get_milp_scheduler(app_state, in_flight)
         milp_lock = _get_milp_dispatch_lock(app_state)
         async with milp_lock:
-            milp_res = milp_sched.assign([task], workers_cache, record_in_flight=False)
+            milp_res = await asyncio.to_thread(
+                milp_sched.assign, [task], workers_cache, False
+            )
             assignments = getattr(milp_res, "assignments", None)
             if assignments is None:
                 assignments = cast(Any, milp_res)[0]
@@ -356,6 +424,8 @@ async def execute_task_contract(
 
     queue_ms = 0.0
     exec_ms = 0.0
+    resp_active_cnt: int | None = None
+    resp_queue_len: int | None = None
     worker_status = "ok"
     failover = False
     result: dict[str, Any] = {}
@@ -368,8 +438,7 @@ async def execute_task_contract(
 
     # 3. Guarantee in-flight counter decrements even on setup/dispatch error
     try:
-        await redis_client.incr(f"inflight:{assigned_worker}")
-        await redis_client.incr(f"cluster:inflight:{assigned_worker}")
+        await _mirror_redis_inflight(app_state, redis_client, assigned_worker, 1, in_flight=in_flight)
         client_stats: Any = getattr(app_state, "client_stats", None)
         if client_stats is not None:
             client_stats.record_enqueue(req.client_id, start_mono)
@@ -418,6 +487,8 @@ async def execute_task_contract(
                     "client_task_type": req.client_task_type,
                 },
             )
+        if on_registered is not None:
+            on_registered()
 
         # 4. Forward to the worker or execute in-process if standalone/virtual
         assigned_ep = endpoint_map.get(assigned_worker, first_ep)
@@ -503,7 +574,9 @@ async def execute_task_contract(
                 )
             )
 
-            async def _dispatch_http(target_url: str) -> tuple[str, dict[str, Any], float, float]:
+            async def _dispatch_http(
+                target_url: str,
+            ) -> tuple[str, dict[str, Any], float, float, int | None, int | None]:
                 ext_client = getattr(app_state, "worker_http_client", None)
                 if ext_client is not None:
                     resp = await ext_client.post(target_url, json=worker_payload)
@@ -514,11 +587,17 @@ async def execute_task_contract(
                     resp_data = resp.json()
                     q_ms = float(resp_data.get("queue_ms", 0.0))
                     e_ms = float(resp_data.get("execution_ms", 0.0))
+                    raw_act = resp_data.get("active_task_count")
+                    raw_ql = resp_data.get("current_queue_length")
+                    act_val = int(raw_act) if isinstance(raw_act, int) and not isinstance(raw_act, bool) else None
+                    ql_val = int(raw_ql) if isinstance(raw_ql, int) and not isinstance(raw_ql, bool) else None
                     return (
                         "ok",
                         resp_data.get("result", {}),
                         q_ms if math.isfinite(q_ms) and q_ms >= 0.0 else 0.0,
                         e_ms if math.isfinite(e_ms) and e_ms >= 0.0 else 0.0,
+                        act_val,
+                        ql_val,
                     )
                 if resp.status_code in (400, 413, 422):
                     detail_msg = resp.text
@@ -528,7 +607,14 @@ async def execute_task_contract(
                         pass
                     raise HTTPException(status_code=resp.status_code, detail=str(detail_msg))
                 if resp.status_code == 503:
-                    return "rejected_503", {"status": "rejected_503", "detail": "Worker queue full"}, 0.0, 0.0
+                    return (
+                        "rejected_503",
+                        {"status": "rejected_503", "detail": "Worker queue full"},
+                        0.0,
+                        0.0,
+                        None,
+                        None,
+                    )
                 if resp.status_code in (504, 408):
                     q_ms = 0.0
                     if resp.content:
@@ -541,12 +627,16 @@ async def execute_task_contract(
                         {"status": "timeout", "detail": "Task wait time exceeded timeout"},
                         q_ms if math.isfinite(q_ms) and q_ms >= 0.0 else 0.0,
                         0.0,
+                        None,
+                        None,
                     )
-                return f"error_{resp.status_code}", {"error": resp.text}, 0.0, 0.0
+                return f"error_{resp.status_code}", {"error": resp.text}, 0.0, 0.0, None, None
 
             worker_url = _build_worker_execute_url(assigned_worker, worker_snap, endpoint_map, endpoints)
             try:
-                worker_status, result, queue_ms, exec_ms = await _dispatch_http(worker_url)
+                worker_status, result, queue_ms, exec_ms, resp_active_cnt, resp_queue_len = (
+                    await _dispatch_http(worker_url)
+                )
             except HTTPException:
                 raise
             except (httpx.ConnectError, httpx.NetworkError):
@@ -556,7 +646,7 @@ async def execute_task_contract(
                     if hasattr(cluster_state, "evict_worker"):
                         await cluster_state.evict_worker(assigned_worker)
                     live_workers = workers_cache or await cluster_state.get_active_workers()
-                    killed_set = getattr(cluster_state, "killed_workers", set())
+                    killed_set: set[str] = getattr(cluster_state, "killed_workers", set())
                     remaining = [
                         w
                         for w in live_workers
@@ -589,17 +679,16 @@ async def execute_task_contract(
                             )
                         failover = True
                         in_flight.decrement(assigned_worker, task_id=task.task_id)
-                        await redis_client.decr(f"inflight:{assigned_worker}")
-                        await redis_client.decr(f"cluster:inflight:{assigned_worker}")
+                        await _mirror_redis_inflight(app_state, redis_client, assigned_worker, -1, in_flight=in_flight)
                         assigned_worker = fallback_w.worker_id
+                        worker_snap = fallback_w
                         worker_inflight_at_dispatch = in_flight.increment(
                             assigned_worker,
                             task_id=task.task_id,
                             cpu_demand_pct=task.cpu_demand_pct,
                             mem_demand_mb=task.mem_demand_mb,
                         )
-                        await redis_client.incr(f"inflight:{assigned_worker}")
-                        await redis_client.incr(f"cluster:inflight:{assigned_worker}")
+                        await _mirror_redis_inflight(app_state, redis_client, assigned_worker, 1, in_flight=in_flight)
                         live_dispatch_tracker.record_dispatch(assigned_worker)
                         worker_cpu_pct_at_dispatch = fallback_w.cpu_percent
                         test_manager.update_inflight_worker(
@@ -613,7 +702,14 @@ async def execute_task_contract(
                             assigned_worker, fallback_w, endpoint_map, endpoints
                         )
                         try:
-                            worker_status, result, queue_ms, exec_ms = await _dispatch_http(fallback_url)
+                            (
+                                worker_status,
+                                result,
+                                queue_ms,
+                                exec_ms,
+                                resp_active_cnt,
+                                resp_queue_len,
+                            ) = await _dispatch_http(fallback_url)
                         except (httpx.ConnectError, httpx.NetworkError):
                             worker_status = "unavailable"
                             result = {
@@ -637,8 +733,22 @@ async def execute_task_contract(
                 result = {"error": str(exc)}
     finally:
         in_flight.decrement(assigned_worker, task_id=task.task_id)
-        await redis_client.decr(f"inflight:{assigned_worker}")
-        await redis_client.decr(f"cluster:inflight:{assigned_worker}")
+        await _mirror_redis_inflight(app_state, redis_client, assigned_worker, -1, in_flight=in_flight)
+
+    worker_feedback: Any = getattr(app_state, "worker_feedback", None)
+    if worker_feedback is not None:
+        if worker_status == "ok":
+            worker_feedback.record_success(
+                assigned_worker,
+                task_type=t_type,
+                exec_ms=exec_ms,
+                queue_ms=queue_ms,
+                active_task_count=resp_active_cnt,
+                queue_length=resp_queue_len,
+                queue_capacity=getattr(worker_snap, "queue_capacity", None),
+            )
+        elif worker_status == "rejected_503":
+            worker_feedback.record_rejection_503(assigned_worker)
 
     if worker_ip == "virtual" and worker_snap and hasattr(cluster_state, "update_telemetry"):
         delta_cpu = 15.0 if t_type in ("heavy", "hash", "hashing") else 3.0
@@ -709,7 +819,10 @@ async def execute_task_contract(
             degraded=False,
             timestamp=datetime.now(UTC),
         )
-        await history.record_assignment(assignment)
+        await history.record_assignment(
+            assignment,
+            background_tasks=getattr(app_state, "bg_tasks", None),
+        )
 
     return TaskContractResponse(
         result=result,

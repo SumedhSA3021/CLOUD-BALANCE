@@ -65,6 +65,7 @@ def start_test(
     in_flight_tracker: InFlightTracker | None = None,
     test_id: str | None = None,
     metadata: dict[str, Any] | None = None,
+    schedule_async_redis_reset: bool = True,
 ) -> None:
     """Initialize a test run under the mode lock.
 
@@ -106,7 +107,50 @@ def start_test(
             for w in WORKERS:
                 mem._data[f"inflight:{w}"] = ("0", float("inf"))
                 mem._data[f"cluster:inflight:{w}"] = ("0", float("inf"))
-        else:
+        elif schedule_async_redis_reset:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(reset_redis_test_keys(redis_client, normalized_mode))
+            except RuntimeError:
+                asyncio.run(reset_redis_test_keys(redis_client, normalized_mode))
+
+
+def transition_test_phase(
+    mode: str | None,
+    redis_client: DualRedisClient | None = None,
+    in_flight_tracker: InFlightTracker | None = None,
+    test_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    schedule_async_redis_reset: bool = True,
+) -> None:
+    """Reset ALL per-phase counters/cursors while keeping the test mode lock engaged."""
+    global _TEST_RUNNING, _TEST_MODE, _TEST_ID, _TEST_METADATA
+
+    normalized_mode = mode.lower().strip() if mode else None
+    _TEST_RUNNING = True
+    _TEST_MODE = normalized_mode
+    _TEST_ID = test_id
+    _TEST_METADATA = metadata or {}
+
+    reset_solver_call_count()
+    reset_fallback_call_count()
+
+    from app.core.live_stats import live_dispatch_tracker
+
+    live_dispatch_tracker.reset_current_test()
+
+    if in_flight_tracker is not None:
+        in_flight_tracker.clear()
+
+    if redis_client is not None and normalized_mode is not None:
+        if getattr(redis_client, "_using_memory", False) and hasattr(redis_client, "_memory_store"):
+            mem = redis_client._memory_store
+            mem._data["sched_mode"] = (normalized_mode, float("inf"))
+            mem._data["rr_counter"] = ("0", float("inf"))
+            for w in WORKERS:
+                mem._data[f"inflight:{w}"] = ("0", float("inf"))
+                mem._data[f"cluster:inflight:{w}"] = ("0", float("inf"))
+        elif schedule_async_redis_reset:
             try:
                 loop = asyncio.get_running_loop()
                 loop.create_task(reset_redis_test_keys(redis_client, normalized_mode))

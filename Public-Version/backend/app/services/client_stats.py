@@ -65,17 +65,16 @@ class ClientStatsService:
         rec.wait_samples_ms.append(max(0.0, queue_wait_ms))
         rec.served_by[worker_id] = rec.served_by.get(worker_id, 0) + 1
 
-    def record_dropped(self, client_id: str) -> None:
-        """Decrement queued count if a task could not be assigned."""
-        rec = self._clients.get(client_id)
-        if rec is not None:
-            rec.queued_count = max(0, rec.queued_count - 1)
-
     def get_lambda_total(self, now_mono: float | None = None) -> float:
         """Compute total cluster arrival rate (req/sec) across all clients."""
         now = now_mono if now_mono is not None else time.monotonic()
         self._prune_timestamps(self._global_arrivals, now)
         return round(len(self._global_arrivals) / self._window_sec, 2)
+
+    def reset(self) -> None:
+        """Clear per-phase cached client arrival/queue/served counters."""
+        self._clients.clear()
+        self._global_arrivals.clear()
 
     def get_client_stats(self, now_mono: float | None = None) -> list[ClientStats]:
         """Return sorted list of ClientStats for all known clients."""

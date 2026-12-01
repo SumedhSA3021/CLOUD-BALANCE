@@ -10,6 +10,7 @@ from fastapi import WebSocket
 
 from app.core.logging import get_logger
 from app.models.schemas import ClusterSnapshot
+from app.schedulers.test_hooks import get_current_test_metadata
 from app.services.client_stats import ClientStatsService
 from app.services.cluster_state import ClusterStateService
 from app.services.history import HistoryService
@@ -58,10 +59,23 @@ class WebSocketBroadcaster:
         worker_items = await self._cluster_state.get_worker_snapshots()
         recent_assignments = self._history.get_recent_assignments(limit=20)
         clients = self._client_stats.get_client_stats()
-        measured_lambda = self._client_stats.get_lambda_total()
-        effective_lambda = (
-            measured_lambda if measured_lambda > 0.0 else self._scheduler_state.configured_lambda
+        measured_lambda = round(self._client_stats.get_lambda_total(), 2)
+
+        test_meta = get_current_test_metadata()
+        if test_meta and "mode" in test_meta:
+            raw_mode = str(test_meta["mode"]).lower().strip()
+            effective_scheduler = (
+                "round_robin" if "round_robin" in raw_mode else "ortools_milp"
+            )
+        else:
+            effective_scheduler = self._scheduler_state.active_scheduler_name
+
+        avg_solver_ms = (
+            0.0
+            if effective_scheduler == "round_robin" or measured_lambda == 0.0
+            else self._history.get_avg_solver_latency_ms()
         )
+        live_queue_depth = sum(max(0, int(w.queue_length)) for w in worker_items)
 
         return ClusterSnapshot(
             type="CLUSTER_SNAPSHOT",
@@ -69,10 +83,10 @@ class WebSocketBroadcaster:
             workers=worker_items,
             recent_assignments=recent_assignments,
             clients=clients,
-            queue_depth=self._scheduler_state.queue_depth,
-            active_scheduler=self._scheduler_state.active_scheduler_name,
-            lambda_total=effective_lambda,
-            avg_solver_latency_ms=self._history.get_avg_solver_latency_ms(),
+            queue_depth=live_queue_depth,
+            active_scheduler=effective_scheduler,
+            lambda_total=measured_lambda,
+            avg_solver_latency_ms=avg_solver_ms,
             degraded_mode=self._history.degraded_mode,
             degraded_warning=self._history.degraded_warning,
         )

@@ -27,17 +27,6 @@ class SchedulerName(StrEnum):
     ROUND_ROBIN = "round_robin"
 
 
-class TaskStatus(StrEnum):
-    """Lifecycle states of a client task."""
-
-    QUEUED = "QUEUED"
-    ASSIGNED = "ASSIGNED"
-    DISPATCHED = "DISPATCHED"
-    COMPLETED = "COMPLETED"
-    FAILED = "FAILED"
-    DEGRADED_ASSIGNED = "DEGRADED_ASSIGNED"
-
-
 def compute_worker_status(cpu_percent: float, memory_percent: float) -> WorkerStatus:
     """Classify worker health according to strict SLA thresholds:
     - CRITICAL: cpu >= 85 or ram >= 90
@@ -52,8 +41,8 @@ def compute_worker_status(cpu_percent: float, memory_percent: float) -> WorkerSt
 
 
 class TaskRequest(BaseModel):
-    """Inbound payload sent by client laptops to POST /api/v1/tasks.
-    Clients NEVER specify CPU or RAM; they only declare client_id and task_type.
+    """Task input model used by offline benchmark simulations and unit tests.
+    Live HTTP requests to POST /tasks and POST /api/v1/tasks use TaskContractRequest (app/api/tasks.py).
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
@@ -128,26 +117,6 @@ class Task(BaseModel):
             created_at=ts,
             queued_at=ts,
         )
-
-
-class TaskSubmissionResponse(BaseModel):
-    """Response returned to clients upon task submission."""
-
-    model_config = ConfigDict(frozen=True)
-
-    accepted: bool = True
-    task_id: str
-    client_id: str
-    task_type: TaskType
-    cpu_demand_pct: float
-    mem_demand_mb: float
-    duration_sec: float
-    matrix_dim: int
-    queue_depth: int
-    queued_at: datetime
-    mode: str = "milp"
-    dispatch_seq: int | None = None
-    assigned_worker_id: str | None = None
 
 
 class Telemetry(BaseModel):
@@ -237,7 +206,7 @@ class WorkerSnapshotItem(BaseModel):
 
 
 class DispatchPayload(BaseModel):
-    """Payload dispatched from Controller to internal Worker VM (:8001/execute)."""
+    """Legacy matrix dispatch payload schema retained for contract test compatibility."""
 
     model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
@@ -246,19 +215,6 @@ class DispatchPayload(BaseModel):
     matrix_dim: int = Field(..., ge=10, le=10000)
     cpu_demand_pct: float = Field(default=25.0, ge=0.0, le=100.0)
     mem_demand_mb: float = Field(default=256.0, ge=0.0)
-
-
-class WorkerExecutionResponse(BaseModel):
-    """Response returned by Worker VM after running np.dot workload."""
-
-    model_config = ConfigDict(frozen=True)
-
-    task_id: str
-    worker_id: str
-    status: str = "COMPLETED"
-    execution_ms: float
-    matrix_dim: int
-    checksum: float
 
 
 class Assignment(BaseModel):

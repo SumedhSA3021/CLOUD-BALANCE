@@ -30,7 +30,7 @@ class SchedulerStateService:
             if "round_robin" in str(default_scheduler).lower()
             else SchedulerName.ORTOOLS_MILP.value
         )
-        self._configured_lambda: float = 12.0
+        self._configured_lambda: float = 0.0
         self._running: bool = False
         self._loop_task: asyncio.Task[None] | None = None
 

@@ -38,6 +38,7 @@ from app.core.logger import (
     write_test_summary,
 )
 from app.core.logging import get_logger
+from app.core.paired_eval import PairedTestPlan, PhaseSpec, evaluate_paired_summaries
 from app.core.security import resolve_app_settings, verify_admin_token
 from app.core.simulator import simulator_manager
 from app.schedulers.ortools_milp import get_fallback_call_count
@@ -47,6 +48,7 @@ from app.schedulers.test_hooks import (
     is_test_running,
     reset_redis_test_keys,
     start_test,
+    transition_test_phase,
 )
 
 logger = get_logger("api.admin")
@@ -60,6 +62,7 @@ class TestState(StrEnum):
     ARMED = "armed"
     RUNNING = "running"
     DRAINING = "draining"
+    COOLDOWN = "cooldown"
 
 
 class StartTestRequest(BaseModel):
@@ -102,6 +105,60 @@ class StartTestRequest(BaseModel):
         return cleaned
 
 
+class StartPairedTestRequest(BaseModel):
+    """Payload for POST /admin/test/paired/start ('MILP vs RR' paired mode)."""
+
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
+
+    duration_s: float = Field(default=30.0, gt=0.0, le=120.0)
+    cooldown_s: float = Field(default=20.0, ge=0.0, le=300.0)
+    order: str = Field(
+        default="alternate",
+        description="Paired phase ordering: 'milp_first', 'rr_first', or 'alternate'",
+    )
+    repeats: int = Field(default=3, ge=1, le=10)
+    lambda_per_client: float = Field(default=3.0, gt=0.0, le=1000.0)
+    heavy_ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+    seed: int = Field(default=42)
+    load_source: str = Field(default="simulator", description="'simulator' or 'external'")
+    arming_delay_sec: float | None = Field(
+        default=None,
+        ge=3.0,
+        le=30.0,
+        description="Optional arming delay before each phase start_at (3..30s).",
+    )
+    idle_cpu_threshold_pct: float = Field(
+        default=10.0,
+        ge=0.0,
+        le=100.0,
+        description="Max worker CPU % required before starting the next phase.",
+    )
+    cooldown_timeout_sec: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=600.0,
+        description="Maximum total seconds spent waiting in cooldown before proceeding.",
+    )
+
+    @field_validator("order", mode="before")
+    @classmethod
+    def validate_order(cls, v: Any) -> str:
+        cleaned = str(v or "alternate").lower().strip()
+        if cleaned not in ("milp_first", "rr_first", "alternate"):
+            raise ValueError(
+                f"Unsupported order '{v}'. Use 'milp_first', 'rr_first', or 'alternate'."
+            )
+        return cleaned
+
+    @field_validator("load_source", mode="before")
+    @classmethod
+    def validate_paired_load_source(cls, v: Any) -> str:
+        cleaned = str(v or "simulator").lower().strip()
+        if cleaned not in ("simulator", "external"):
+            raise ValueError(f"Unsupported load_source '{v}'. Use 'simulator' or 'external'.")
+        return cleaned
+
+
 class TestStatusResponse(BaseModel):
     """Payload returned by GET /test/status."""
 
@@ -120,6 +177,18 @@ class TestStatusResponse(BaseModel):
     ok: int | None = 0
     failed: int | None = 0
     server_time: float | None = None
+    # Additive Phase 2 paired-mode status fields
+    test_mode: str | None = None
+    pair_id: str | None = None
+    pair_index: int | None = None
+    total_pairs: int | None = None
+    phase_index: int | None = None
+    total_phases: int | None = None
+    phase_order: str | None = None
+    cooldown_remaining_s: float | None = None
+    cooldown_reason: str | None = None
+    expected_total_s: float | None = None
+    aborted: bool = False
 
 
 class RegisteredClientsResponse(BaseModel):
@@ -157,8 +226,16 @@ class ActiveTestManager:
         self._app_state: Any = None
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._sampler_task: asyncio.Task[None] | None = None
+        self._summary_write_task: asyncio.Task[Any] | None = None
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
+        self.test_mode: str = "single"
+        self._paired_plan: PairedTestPlan | None = None
+        self._active_phase: PhaseSpec | None = None
+        self._cooldown_remaining_s: float | None = None
+        self._cooldown_reason: str | None = None
+        self._aborted_pairs_by_id: dict[str, set[int]] = {}
+        self._completed_pair_phases: dict[int, set[str]] = {}
 
     def record_client_poll(self, client_id: str | None, sync: bool | None) -> None:
         """Track synced /client portals polling GET /test/status."""
@@ -170,7 +247,15 @@ class ActiveTestManager:
         if sync is False:
             self._ready_clients.pop(cid, None)
         elif sync is True:
-            self._ready_clients[cid] = time.time()
+            now = time.time()
+            if cid not in self._ready_clients and len(self._ready_clients) >= 128:
+                cutoff = now - self.client_ready_window_sec
+                self._ready_clients = {
+                    k: ts for k, ts in self._ready_clients.items() if ts >= cutoff
+                }
+                if len(self._ready_clients) >= 128:
+                    return
+            self._ready_clients[cid] = now
 
     def clear_ready_clients(self, max_age_sec: float | None = None) -> None:
         """Clear all registered client heartbeats or prune entries older than `max_age_sec`."""
@@ -247,6 +332,8 @@ class ActiveTestManager:
             self.counters["failed"] += 1
 
     def get_status(self) -> dict[str, Any]:
+        plan = self._paired_plan
+        phase = self._active_phase
         return {
             "state": self.state.value,
             "test_id": self.test_id,
@@ -261,7 +348,103 @@ class ActiveTestManager:
             "ok": self.counters["ok"],
             "failed": self.counters["failed"],
             "server_time": round(time.time(), 3),
+            "test_mode": self.test_mode if self.state != TestState.IDLE else None,
+            "pair_id": plan.pair_id if plan is not None else None,
+            "pair_index": phase.pair_index if (plan is not None and phase is not None) else None,
+            "total_pairs": plan.repeats if plan is not None else None,
+            "phase_index": phase.phase_index if (plan is not None and phase is not None) else None,
+            "total_phases": len(plan.phases) if plan is not None else None,
+            "phase_order": phase.phase_order if (plan is not None and phase is not None) else None,
+            "cooldown_remaining_s": self._cooldown_remaining_s,
+            "cooldown_reason": self._cooldown_reason,
+            "expected_total_s": plan.expected_total_s if plan is not None else None,
+            "aborted": bool(plan.aborted) if plan is not None else False,
         }
+
+    def get_active_client_plan(self, client_id: str) -> dict[str, Any]:
+        """Return server-frozen schedule for the active paired phase (public read-only)."""
+        plan = self._paired_plan
+        phase = self._active_phase
+        if (
+            plan is None
+            or phase is None
+            or self.state not in (TestState.ARMED, TestState.RUNNING)
+        ):
+            return {"paired": False}
+        schedule = plan.get_schedule_for_client(phase.pair_index, client_id)
+        planned_heavy = sum(1 for item in schedule if item.get("task_type") == "heavy")
+        planned_light = len(schedule) - planned_heavy
+        return {
+            "paired": True,
+            "pair_id": plan.pair_id,
+            "pair_index": phase.pair_index,
+            "phase_index": phase.phase_index,
+            "global_phase_index": phase.global_phase_index,
+            "phase_order": phase.phase_order,
+            "test_id": phase.test_id,
+            "mode": phase.mode,
+            "seed": phase.seed,
+            "start_at": self.start_at,
+            "duration_s": plan.duration_s,
+            "lambda_per_client": plan.lambda_per_client,
+            "heavy_ratio": plan.heavy_ratio,
+            "planned_light": planned_light,
+            "planned_heavy": planned_heavy,
+            "schedule": schedule,
+        }
+
+    async def _reset_per_phase_state(
+        self,
+        app_state: Any,
+        *,
+        next_mode: str | None,
+        next_test_id: str | None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        """Reset ALL per-phase state: RR cursor, MILP counters, in-flight, live_dispatch, cached telemetry/queues."""
+        resolved_state = getattr(app_state, "state", app_state) if app_state is not None else None
+        redis_client = getattr(resolved_state, "redis_client", None) if resolved_state is not None else None
+        in_flight = getattr(resolved_state, "in_flight_tracker", None) if resolved_state is not None else None
+        milp_sched = getattr(resolved_state, "milp_scheduler", None) if resolved_state is not None else None
+        client_stats = getattr(resolved_state, "client_stats", None) if resolved_state is not None else None
+        cluster_state = getattr(resolved_state, "cluster_state", None) if resolved_state is not None else None
+
+        transition_test_phase(
+            mode=next_mode,
+            redis_client=redis_client,
+            in_flight_tracker=in_flight,
+            test_id=next_test_id,
+            metadata=metadata,
+            schedule_async_redis_reset=False,
+        )
+        if redis_client is not None:
+            if next_mode is not None and not getattr(redis_client, "_using_memory", True):
+                await reset_redis_test_keys(redis_client, next_mode)
+            elif next_mode is None:
+                sched_state = getattr(resolved_state, "scheduler_state", None) if resolved_state is not None else None
+                default_sched = str(getattr(sched_state, "active_scheduler_name", "ortools_milp"))
+                await redis_client.set("sched_mode", default_sched)
+                await redis_client.set("rr_counter", "0")
+                for w in ("worker-1", "worker-2", "worker-3"):
+                    await redis_client.set(f"inflight:{w}", "0")
+                    await redis_client.set(f"cluster:inflight:{w}", "0")
+
+        if milp_sched is not None and hasattr(milp_sched, "_rr_tie_break"):
+            milp_sched._rr_tie_break = 0
+        worker_feedback = getattr(resolved_state, "worker_feedback", None) if resolved_state is not None else None
+        if worker_feedback is not None and hasattr(worker_feedback, "reset"):
+            worker_feedback.reset()
+        history_svc = getattr(resolved_state, "history", None) if resolved_state is not None else None
+        if history_svc is not None and hasattr(history_svc, "clear_solver_latencies"):
+            history_svc.clear_solver_latencies()
+        if client_stats is not None and hasattr(client_stats, "reset"):
+            client_stats.reset()
+        if cluster_state is not None and hasattr(cluster_state, "reset_cached_phase_state"):
+            await cluster_state.reset_cached_phase_state()
+
+        self.counters = {"sent": 0, "ok": 0, "failed": 0}
+        self._active_tasks.clear()
+        self._timed_out_task_ids.clear()
 
     async def start(
         self,
@@ -306,32 +489,149 @@ class ActiveTestManager:
                         "seed": seed,
                         "load_source": load_source,
                     },
+                    schedule_async_redis_reset=False,
                 )
-                if redis_client is not None and not getattr(redis_client, "_using_memory", True):
-                    await reset_redis_test_keys(redis_client, mode)
             except ModeLockedError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=str(exc),
                 ) from exc
 
-            self.test_id = test_id
-            self.mode = mode
-            self.duration_s = duration_s
-            self.lambda_per_client = lambda_per_client
-            self.heavy_ratio = heavy_ratio
-            self.seed = seed
-            self.load_source = load_source
-            self.counters = {"sent": 0, "ok": 0, "failed": 0}
-            self._active_tasks.clear()
-            self._timed_out_task_ids.clear()
-            self._stop_requested = False
-            self._app_state = app_state
-            self.start_at = start_at
-            self.state = TestState.ARMED
+            try:
+                self.test_mode = "single"
+                self._paired_plan = None
+                self._active_phase = None
+                self._cooldown_remaining_s = None
+                self._cooldown_reason = None
+                self.test_id = test_id
+                self.mode = mode
+                self.duration_s = duration_s
+                self.lambda_per_client = lambda_per_client
+                self.heavy_ratio = heavy_ratio
+                self.seed = seed
+                self.load_source = load_source
+                worker_feedback = getattr(resolved_state, "worker_feedback", None)
+                if worker_feedback is not None and hasattr(worker_feedback, "reset"):
+                    worker_feedback.reset()
+                if load_source == "external":
+                    simulator_manager.reset_counters()
+                self.counters = {"sent": 0, "ok": 0, "failed": 0}
+                self._active_tasks.clear()
+                self._timed_out_task_ids.clear()
+                self._stop_requested = False
+                self._app_state = app_state
+                self.start_at = start_at
+                self.state = TestState.ARMED
+
+                if redis_client is not None and not getattr(redis_client, "_using_memory", True):
+                    await reset_redis_test_keys(redis_client, mode)
+            except Exception:
+                self._reset_to_idle()
+                raise
 
             # Spawn lifecycle worker
             self._lifecycle_task = asyncio.create_task(self._run_lifecycle(app_state))
+            return self.get_status()
+
+    async def start_paired(
+        self,
+        req: StartPairedTestRequest,
+        app_state: Any,
+    ) -> dict[str, Any]:
+        """Start an automated paired 'MILP vs RR' run with frozen server plan and guarded cooldown."""
+        async with self._get_lock():
+            if self.state != TestState.IDLE or is_test_running():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Another test is already active in state '{self.state.value}'. Only one test at a time.",
+                )
+
+            resolved_state = getattr(app_state, "state", app_state)
+            eff_arm = (
+                float(req.arming_delay_sec)
+                if req.arming_delay_sec is not None
+                else self.arming_delay_sec
+            )
+            eff_cd_timeout = (
+                float(req.cooldown_timeout_sec)
+                if req.cooldown_timeout_sec is not None
+                else max(float(req.cooldown_s) + 60.0, 90.0)
+            )
+            plan = PairedTestPlan.create(
+                duration_s=float(req.duration_s),
+                cooldown_s=float(req.cooldown_s),
+                order=req.order,
+                repeats=int(req.repeats),
+                lambda_per_client=float(req.lambda_per_client),
+                heavy_ratio=float(req.heavy_ratio),
+                base_seed=int(req.seed),
+                load_source=req.load_source,
+                arming_delay_sec=eff_arm,
+                idle_cpu_threshold_pct=float(req.idle_cpu_threshold_pct),
+                cooldown_timeout_sec=eff_cd_timeout,
+                ready_clients=self.get_ready_clients(),
+            )
+            first_phase = plan.phases[0]
+            start_at = round(time.time() + eff_arm, 3)
+
+            redis_client = getattr(resolved_state, "redis_client", None)
+            in_flight = getattr(resolved_state, "in_flight_tracker", None)
+            phase_meta = {
+                "mode": first_phase.mode,
+                "duration_s": plan.duration_s,
+                "lambda_per_client": plan.lambda_per_client,
+                "heavy_ratio": plan.heavy_ratio,
+                "seed": first_phase.seed,
+                "load_source": plan.load_source,
+                "pair_id": plan.pair_id,
+                "pair_index": first_phase.pair_index,
+                "phase_order": first_phase.phase_order,
+            }
+            try:
+                start_test(
+                    mode=first_phase.mode,
+                    redis_client=redis_client,
+                    in_flight_tracker=in_flight,
+                    test_id=first_phase.test_id,
+                    metadata=phase_meta,
+                    schedule_async_redis_reset=False,
+                )
+            except ModeLockedError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=str(exc),
+                ) from exc
+
+            try:
+                self.test_mode = "paired"
+                self._paired_plan = plan
+                self._active_phase = first_phase
+                self._completed_pair_phases = {}
+                self._cooldown_remaining_s = None
+                self._cooldown_reason = None
+                self.test_id = first_phase.test_id
+                self.mode = first_phase.mode
+                self.duration_s = plan.duration_s
+                self.lambda_per_client = plan.lambda_per_client
+                self.heavy_ratio = plan.heavy_ratio
+                self.seed = first_phase.seed
+                self.load_source = plan.load_source
+                self._stop_requested = False
+                self._app_state = app_state
+                self.start_at = start_at
+                self.state = TestState.ARMED
+
+                await self._reset_per_phase_state(
+                    app_state,
+                    next_mode=first_phase.mode,
+                    next_test_id=first_phase.test_id,
+                    metadata=phase_meta,
+                )
+            except Exception:
+                self._reset_to_idle()
+                raise
+
+            self._lifecycle_task = asyncio.create_task(self._run_paired_lifecycle(app_state))
             return self.get_status()
 
     async def _drain_inflight_tasks(self, app_state: Any) -> None:
@@ -391,10 +691,23 @@ class ActiveTestManager:
                 return self.get_status()
 
             self._stop_requested = True
+            plan = self._paired_plan
+            if plan is not None:
+                plan.aborted = True
+                # Any pair that has not completed BOTH phases is marked invalid on abort
+                incomplete_indices = {
+                    p.pair_index
+                    for p in plan.phases
+                    if len(self._completed_pair_phases.get(p.pair_index, set())) < 2
+                }
+                plan.aborted_pair_indices.update(incomplete_indices)
+                self._aborted_pairs_by_id.setdefault(plan.pair_id, set()).update(incomplete_indices)
+
+            was_in_cooldown = self.state == TestState.COOLDOWN
             self.state = TestState.DRAINING
 
-            # Cancel internal simulator spawning if running
-            await simulator_manager.stop()
+            # Stop spawning new simulated requests while allowing in-flight tasks to drain cleanly
+            await simulator_manager.stop_spawning()
 
             task = self._lifecycle_task
             self._lifecycle_task = None
@@ -405,8 +718,32 @@ class ActiveTestManager:
                 except (asyncio.CancelledError, Exception):
                     pass
 
-            await self._drain_inflight_tasks(self._app_state)
-            await self._finalize_async()
+            if self._summary_write_task is not None and not self._summary_write_task.done():
+                try:
+                    await self._summary_write_task
+                except Exception:
+                    pass
+                self._summary_write_task = None
+
+            await self._stop_sampler()
+            if not was_in_cooldown and self.test_id:
+                await self._drain_inflight_tasks(self._app_state)
+                await simulator_manager.stop()
+                if plan is not None and self._app_state is not None:
+                    await self._finalize_async(reset_idle=False)
+                    await self._reset_per_phase_state(
+                        self._app_state, next_mode=None, next_test_id=None, metadata={}
+                    )
+                    self._reset_to_idle()
+                else:
+                    await self._finalize_async()
+            else:
+                await simulator_manager.stop()
+                if self._app_state is not None:
+                    await self._reset_per_phase_state(
+                        self._app_state, next_mode=None, next_test_id=None, metadata={}
+                    )
+                self._reset_to_idle()
             return self.get_status()
 
     async def _sample_worker_loop(self, test_id: str, app_state: Any) -> None:
@@ -515,17 +852,243 @@ class ActiveTestManager:
             pass
         finally:
             await self._stop_sampler()
-            await simulator_manager.stop()
-            if not self._stop_requested:
+            if self._stop_requested:
+                await simulator_manager.stop_spawning()
+            else:
+                await simulator_manager.stop()
                 await self._finalize_async()
 
-    def _capture_finalization_snapshot(self) -> tuple[str, str, int | str, float, float, float] | None:
+    async def _run_cooldown_wait(self, app_state: Any, plan: PairedTestPlan) -> None:
+        """Wait >= cooldown_s AND until queue_depth==0, in_flight==0, worker CPU <= threshold (with timeout)."""
+        self.state = TestState.COOLDOWN
+        self.test_id = None
+        self.mode = None
+        self.start_at = None
+        await self._reset_per_phase_state(
+            app_state, next_mode=None, next_test_id=None, metadata={}
+        )
+
+        resolved_state = getattr(app_state, "state", app_state) if app_state is not None else None
+        cluster_state = getattr(resolved_state, "cluster_state", None) if resolved_state is not None else None
+        in_flight = getattr(resolved_state, "in_flight_tracker", None) if resolved_state is not None else None
+        sched_state = getattr(resolved_state, "scheduler_state", None) if resolved_state is not None else None
+
+        start_mono = time.monotonic()
+        min_end = start_mono + max(0.0, float(plan.cooldown_s))
+        hard_deadline = start_mono + max(float(plan.cooldown_s), float(plan.cooldown_timeout_sec))
+
+        while not self._stop_requested:
+            now_mono = time.monotonic()
+            rem = max(0.0, min_end - now_mono)
+            self._cooldown_remaining_s = round(rem, 1)
+
+            if now_mono < min_end:
+                self._cooldown_reason = f"Minimum cooldown ({rem:.0f}s remaining)"
+                await asyncio.sleep(min(0.1, max(0.02, rem)))
+                continue
+
+            # Minimum cooldown elapsed; check cluster idle conditions
+            queue_depth = int(getattr(sched_state, "queue_depth", 0) or 0)
+            ctrl_inflight = 0
+            worker_active = 0
+            worker_queue = 0
+            max_cpu = 0.0
+            if cluster_state is not None:
+                workers = await cluster_state.get_active_workers()
+                for w in workers:
+                    worker_active += max(0, int(getattr(w, "active_task_count", 0) or 0))
+                    worker_queue += max(0, int(getattr(w, "queue_length", 0) or 0))
+                    max_cpu = max(max_cpu, float(getattr(w, "cpu_percent", 0.0) or 0.0))
+                    if in_flight is not None:
+                        ctrl_inflight += in_flight.get_count(w.worker_id)
+            elif in_flight is not None:
+                for wid in ("worker-1", "worker-2", "worker-3"):
+                    ctrl_inflight += in_flight.get_count(wid)
+
+            total_q = queue_depth + worker_queue
+            total_if = ctrl_inflight + worker_active
+            if total_q == 0 and total_if == 0 and max_cpu <= plan.idle_cpu_threshold_pct:
+                self._cooldown_remaining_s = 0.0
+                self._cooldown_reason = "Cluster idle"
+                break
+
+            if now_mono >= hard_deadline:
+                warn = (
+                    f"Cooldown timeout reached (queue={total_q}, inflight={total_if}, "
+                    f"max_cpu={max_cpu:.1f}% > {plan.idle_cpu_threshold_pct:.1f}%)"
+                )
+                plan.cooldown_warnings.append(warn)
+                logger.warning("paired_cooldown_timeout", pair_id=plan.pair_id, detail=warn)
+                self._cooldown_remaining_s = 0.0
+                self._cooldown_reason = warn
+                break
+
+            self._cooldown_reason = (
+                f"Waiting for idle (queue={total_q}, inflight={total_if}, "
+                f"max_cpu={max_cpu:.1f}% <= {plan.idle_cpu_threshold_pct:.1f}%)"
+            )
+            await asyncio.sleep(0.1)
+
+        self._cooldown_remaining_s = None
+        self._cooldown_reason = None
+
+    async def _finalize_phase_summary_only(self, phase: PhaseSpec, plan: PairedTestPlan) -> None:
+        """Seal and persist one paired phase summary row without dropping out of paired lifecycle."""
+        if self._finalizing_test_id == phase.test_id or self.is_test_sealed(phase.test_id):
+            return
+        self._finalizing_test_id = phase.test_id
+        fb_count = (
+            get_fallback_call_count()
+            if str(phase.mode).lower().strip() in ("milp", "ortools_milp")
+            else 0
+        )
+        self.seal_test(phase.test_id)
+        if self.test_id == phase.test_id:
+            self.test_id = None
+        try:
+            writer_task = asyncio.create_task(
+                asyncio.to_thread(
+                    write_test_summary,
+                    test_id=phase.test_id,
+                    mode=phase.mode,
+                    seed=phase.seed,
+                    duration_s=plan.duration_s,
+                    lambda_per_client=plan.lambda_per_client,
+                    heavy_ratio=plan.heavy_ratio,
+                    log_path=TEST_LOG_PATH,
+                    summary_path=TEST_SUMMARY_PATH,
+                    milp_fallback_count=fb_count,
+                    samples_path=WORKER_SAMPLES_PATH,
+                    pair_id=plan.pair_id,
+                    pair_index=phase.pair_index,
+                    phase_order=phase.phase_order,
+                )
+            )
+            self._summary_write_task = writer_task
+            await asyncio.shield(writer_task)
+            self._completed_pair_phases.setdefault(phase.pair_index, set()).add(phase.mode)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("paired_phase_summary_write_error", test_id=phase.test_id, error=str(exc))
+        finally:
+            if self._summary_write_task is not None and self._summary_write_task.done():
+                self._summary_write_task = None
+            self._finalizing_test_id = None
+
+    async def _run_paired_lifecycle(self, app_state: Any) -> None:
+        """Execute all frozen phases of a paired 'MILP vs RR' session with strict isolation."""
+        plan = self._paired_plan
+        if plan is None:
+            self._reset_to_idle()
+            return
+        try:
+            for idx, phase in enumerate(plan.phases):
+                if self._stop_requested:
+                    break
+
+                if idx > 0:
+                    phase_meta = {
+                        "mode": phase.mode,
+                        "duration_s": plan.duration_s,
+                        "lambda_per_client": plan.lambda_per_client,
+                        "heavy_ratio": plan.heavy_ratio,
+                        "seed": phase.seed,
+                        "load_source": plan.load_source,
+                        "pair_id": plan.pair_id,
+                        "pair_index": phase.pair_index,
+                        "phase_order": phase.phase_order,
+                    }
+                    await self._reset_per_phase_state(
+                        app_state,
+                        next_mode=phase.mode,
+                        next_test_id=phase.test_id,
+                        metadata=phase_meta,
+                    )
+                    self._active_phase = phase
+                    self.test_id = phase.test_id
+                    self.mode = phase.mode
+                    self.seed = phase.seed
+                    self.duration_s = plan.duration_s
+                    self.lambda_per_client = plan.lambda_per_client
+                    self.heavy_ratio = plan.heavy_ratio
+                    self.start_at = round(time.time() + plan.arming_delay_sec, 3)
+                    self.state = TestState.ARMED
+
+                now = time.time()
+                wait_to_start = max(0.0, (self.start_at if self.start_at is not None else now) - now)
+                if wait_to_start > 0:
+                    await asyncio.sleep(wait_to_start)
+
+                if self._stop_requested:
+                    break
+
+                self.state = TestState.RUNNING
+                logger.info(
+                    "paired_phase_running",
+                    pair_id=plan.pair_id,
+                    pair_index=phase.pair_index,
+                    phase_index=phase.phase_index,
+                    test_id=phase.test_id,
+                    mode=phase.mode,
+                )
+                self._sampler_task = asyncio.create_task(
+                    self._sample_worker_loop(phase.test_id, app_state)
+                )
+
+                if plan.load_source == "simulator":
+                    await simulator_manager.start(
+                        app=app_state,
+                        duration_s=plan.duration_s,
+                        lambda_per_client=plan.lambda_per_client,
+                        heavy_ratio=plan.heavy_ratio,
+                        seed=phase.seed,
+                        start_at=self.start_at if self.start_at is not None else time.time(),
+                        num_clients=3,
+                        on_result=self.record_task_result,
+                        paired_random=True,
+                    )
+                    await asyncio.gather(
+                        asyncio.sleep(plan.duration_s),
+                        simulator_manager.wait_spawning_and_entry_complete(),
+                    )
+                    await simulator_manager.stop_spawning()
+                else:
+                    await asyncio.sleep(plan.duration_s)
+
+                await self._stop_sampler()
+                await self._drain_inflight_tasks(app_state)
+                if plan.load_source == "simulator":
+                    await simulator_manager.stop()
+                await self._finalize_phase_summary_only(phase, plan)
+
+                has_more = idx + 1 < len(plan.phases)
+                if has_more and not self._stop_requested:
+                    await self._run_cooldown_wait(app_state, plan)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await self._stop_sampler()
+            if self._stop_requested:
+                await simulator_manager.stop_spawning()
+            else:
+                await simulator_manager.stop()
+                await self._reset_per_phase_state(
+                    app_state, next_mode=None, next_test_id=None, metadata={}
+                )
+                self._reset_to_idle()
+
+    def _capture_finalization_snapshot(
+        self,
+    ) -> tuple[str, str, int | str, float, float, float, str, int | str, str] | None:
         """Atomically claim active test metadata for summary writing before entering IDLE."""
         if self.state == TestState.IDLE or not self.test_id:
             return None
-        if self._finalizing_test_id == self.test_id:
+        if self._finalizing_test_id == self.test_id or self.is_test_sealed(self.test_id):
             return None
         self._finalizing_test_id = self.test_id
+        plan = self._paired_plan
+        phase = self._active_phase
         return (
             self.test_id,
             self.mode or "milp",
@@ -533,11 +1096,19 @@ class ActiveTestManager:
             self.duration_s if self.duration_s is not None else 0.0,
             self.lambda_per_client if self.lambda_per_client is not None else 0.0,
             self.heavy_ratio if self.heavy_ratio is not None else 0.0,
+            plan.pair_id if plan is not None else "",
+            phase.pair_index if (plan is not None and phase is not None) else "",
+            phase.phase_order if (plan is not None and phase is not None) else "",
         )
 
     def _reset_to_idle(self) -> None:
         """Reset manager state to IDLE after summary row is safely persisted."""
         self.state = TestState.IDLE
+        self.test_mode = "single"
+        self._paired_plan = None
+        self._active_phase = None
+        self._cooldown_remaining_s = None
+        self._cooldown_reason = None
         self.test_id = None
         self.mode = None
         self.start_at = None
@@ -549,12 +1120,12 @@ class ActiveTestManager:
         self._lifecycle_task = None
         end_test()
 
-    async def _finalize_async(self) -> None:
+    async def _finalize_async(self, *, reset_idle: bool = True) -> None:
         """Seal test_id and write summary row BEFORE flipping state to IDLE so callers never race."""
         snap = self._capture_finalization_snapshot()
         try:
             if snap is not None:
-                tid, mode, seed, dur, lam, hr = snap
+                tid, mode, seed, dur, lam, hr, p_id, p_idx, p_order = snap
                 fb_count = (
                     get_fallback_call_count()
                     if str(mode).lower().strip() in ("milp", "ortools_milp")
@@ -570,39 +1141,19 @@ class ActiveTestManager:
                         duration_s=dur,
                         lambda_per_client=lam,
                         heavy_ratio=hr,
+                        log_path=TEST_LOG_PATH,
+                        summary_path=TEST_SUMMARY_PATH,
                         milp_fallback_count=fb_count,
+                        samples_path=WORKER_SAMPLES_PATH,
+                        pair_id=p_id,
+                        pair_index=p_idx,
+                        phase_order=p_order,
                     )
                 except Exception as e:
                     logger.error("test_summary_write_error", error=str(e))
         finally:
-            self._reset_to_idle()
-
-    def _finalize(self) -> None:
-        """Synchronous finalization helper."""
-        snap = self._capture_finalization_snapshot()
-        try:
-            if snap is not None:
-                tid, mode, seed, dur, lam, hr = snap
-                fb_count = (
-                    get_fallback_call_count()
-                    if str(mode).lower().strip() in ("milp", "ortools_milp")
-                    else 0
-                )
-                self.seal_test(tid)
-                try:
-                    write_test_summary(
-                        test_id=tid,
-                        mode=mode,
-                        seed=seed,
-                        duration_s=dur,
-                        lambda_per_client=lam,
-                        heavy_ratio=hr,
-                        milp_fallback_count=fb_count,
-                    )
-                except Exception as e:
-                    logger.error("test_summary_write_error", error=str(e))
-        finally:
-            self._reset_to_idle()
+            if reset_idle:
+                self._reset_to_idle()
 
 
 test_manager = ActiveTestManager()
@@ -650,15 +1201,50 @@ async def admin_start_test(
     request: Request,
     _auth: None = Depends(verify_admin_token),
 ) -> dict[str, Any]:
-    """Start an automated benchmark test (armed -> running -> draining -> idle)."""
+    """Start an automated single-mode benchmark test ('MILP and RR')."""
     return await test_manager.start(payload, request.app)
+
+
+@admin_router.post("/test/paired/start", response_model=TestStatusResponse)
+async def admin_start_paired_test(
+    payload: StartPairedTestRequest,
+    request: Request,
+    _auth: None = Depends(verify_admin_token),
+) -> dict[str, Any]:
+    """Start an automated paired 'MILP vs RR' benchmark session with frozen schedule & cooldown."""
+    return await test_manager.start_paired(payload, request.app)
+
+
+def _read_csv_rows_sync(path: Any) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    with csv_logger._lock, open(path, encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+@admin_router.get("/test/paired/results")
+async def admin_get_paired_results(
+    pair_id: str | None = Query(default=None, max_length=64),
+    _auth: None = Depends(verify_admin_token),
+) -> dict[str, Any]:
+    """Evaluate paired test results into validity badges, 95% t-CIs, and fixed balance verdict."""
+    await asyncio.to_thread(csv_logger.flush)
+    summary_rows = await asyncio.to_thread(_read_csv_rows_sync, TEST_SUMMARY_PATH)
+    log_rows = await asyncio.to_thread(_read_csv_rows_sync, TEST_LOG_PATH)
+
+    return evaluate_paired_summaries(
+        summary_rows,
+        log_rows=log_rows,
+        pair_id=pair_id,
+        aborted_pairs_by_id=test_manager._aborted_pairs_by_id,
+    )
 
 
 @admin_router.post("/test/stop", response_model=TestStatusResponse)
 async def admin_stop_test(
     _auth: None = Depends(verify_admin_token),
 ) -> dict[str, Any]:
-    """Stop active benchmark test, drain in-flight, and write summary."""
+    """Stop active benchmark test (single or paired), drain in-flight, and leave cluster idle."""
     return await test_manager.stop()
 
 
@@ -685,6 +1271,14 @@ async def get_test_status(
     return test_manager.get_status()
 
 
+@public_test_router.get("/test/plan")
+async def get_test_plan(
+    client_id: str = Query(default="client-default", max_length=64),
+) -> dict[str, Any]:
+    """Public endpoint returning the server-frozen schedule for the active paired phase."""
+    return test_manager.get_active_client_plan(client_id)
+
+
 # --- C4: Summary and Stats Endpoints ---
 
 
@@ -694,11 +1288,7 @@ async def get_stats_summary(
 ) -> list[dict[str, Any]]:
     """Return all rows from data/test_summary.csv."""
     await asyncio.to_thread(csv_logger.flush)
-    if not TEST_SUMMARY_PATH.exists():
-        return []
-    with csv_logger._lock, open(TEST_SUMMARY_PATH, encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        return list(reader)
+    return await asyncio.to_thread(_read_csv_rows_sync, TEST_SUMMARY_PATH)
 
 
 @admin_router.get("/stats/download")
@@ -743,11 +1333,11 @@ async def download_stats_summary(
         buf = io.StringIO()
         with csv_logger._lock, open(target_path, encoding="utf-8") as f:
             reader = csv.DictReader(f)
-            writer = csv.DictWriter(buf, fieldnames=TEST_LOG_COLUMNS, extrasaction="ignore")
-            writer.writeheader()
+            dict_writer = csv.DictWriter(buf, fieldnames=TEST_LOG_COLUMNS, extrasaction="ignore")
+            dict_writer.writeheader()
             for row in reader:
                 if row.get("test_id") != "none":
-                    writer.writerow({col: row.get(col, "") for col in TEST_LOG_COLUMNS})
+                    dict_writer.writerow({col: row.get(col, "") for col in TEST_LOG_COLUMNS})
         return Response(
             content=buf.getvalue(),
             media_type="text/csv",
@@ -788,5 +1378,6 @@ async def reset_stats(
 
     live_dispatch_tracker.reset_current_test()
     test_manager.counters = {"sent": 0, "ok": 0, "failed": 0}
+    test_manager._aborted_pairs_by_id.clear()
 
     return {"status": "reset", "detail": "Test logs and summaries cleared"}
