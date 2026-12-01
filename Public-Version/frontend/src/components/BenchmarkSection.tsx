@@ -115,7 +115,7 @@ export const BenchmarkSection: React.FC = () => {
     }
   };
 
-  const handleDownload = async (file: "summary" | "log") => {
+  const handleDownload = async (file: "summary" | "log" | "samples") => {
     if (!token) {
       logout();
       return;

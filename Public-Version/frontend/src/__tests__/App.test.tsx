@@ -100,6 +100,39 @@ vi.mock("../lib/api", () => ({
     total_dispatched: 6,
   })),
   startAdminTest: vi.fn(async () => ({ state: "armed", test_id: "test-1234", sent: 0, ok: 0, failed: 0 })),
+  startPairedAdminTest: vi.fn(async () => ({
+    state: "armed",
+    test_mode: "paired",
+    pair_id: "pair-mock",
+    pair_index: 0,
+    total_pairs: 3,
+    phase_index: 0,
+    total_phases: 6,
+    phase_order: "milp_first",
+    test_id: "test-p1",
+    mode: "milp",
+    sent: 0,
+    ok: 0,
+    failed: 0,
+  })),
+  fetchPairedResults: vi.fn(async () => ({
+    pair_id: null,
+    aborted: false,
+    status: "no_paired_runs",
+    verdict: null,
+    valid_pair_count: 0,
+    invalid_pair_count: 0,
+    min_valid_pairs: 3,
+    milp_field_wins: 0,
+    rr_field_wins: 0,
+    field_ties: 0,
+    fields: {},
+    pairs: [],
+    correlation_note:
+      "cpu_stddev_mean and cpu_imbalance_mean are strongly related, so the 7 fields are not 7 independent signals.",
+    latency_note: "MILP optimizes load balance, not latency.",
+  })),
+  fetchTestPlan: vi.fn(async () => ({ paired: false })),
   stopAdminTest: vi.fn(async () => ({ state: "idle", sent: 0, ok: 0, failed: 0 })),
   downloadStatsFile: vi.fn(async () => {}),
   resetStats: vi.fn(async () => ({ status: "reset", detail: "cleared" })),
@@ -278,6 +311,7 @@ describe("CloudBalance Frontend Components & Pages", () => {
   });
 
   it("renders Benchmark Lab (/benchmark) without least_connections or hot-swap control panel", async () => {
+    const { fetchSnapshotFallback } = await import("../lib/api");
     sessionStorage.setItem("cb_admin_token", "valid-admin-token");
     render(
       <MemoryRouter
@@ -289,6 +323,9 @@ describe("CloudBalance Frontend Components & Pages", () => {
     );
     await waitFor(() => {
       expect(screen.getByText(/2-Scheduler Deterministic Poisson Replay Benchmark/i)).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(fetchSnapshotFallback).toHaveBeenCalledWith("valid-admin-token");
     });
     expect(screen.getByText(/Benchmark Results & Comparison/i)).toBeInTheDocument();
     expect(screen.getByText(/No completed tests yet/i)).toBeInTheDocument();
@@ -363,9 +400,12 @@ describe("CloudBalance Frontend Components & Pages", () => {
     expect(screen.getByRole("combobox")).toBeDisabled();
     await waitFor(() => {
       expect(screen.getByRole("columnheader", { name: "Difference %" })).toBeInTheDocument();
-      expect(screen.getByRole("columnheader", { name: /Clients Seen/i })).toBeInTheDocument();
+      expect(screen.getByTestId("toggle-run-history")).toBeInTheDocument();
     });
     expect(fetchSnapshotFallback).toHaveBeenCalledWith("valid-admin-token");
+    expect(screen.queryByText(/test-milp-1/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("toggle-run-history"));
+    expect(screen.getByRole("columnheader", { name: /Clients Seen/i })).toBeInTheDocument();
     expect(screen.getByText(/test-milp-1/i)).toBeInTheDocument();
     expect(screen.getByText(/test-rr-1/i)).toBeInTheDocument();
     vi.mocked(fetchStatsSummary).mockResolvedValue([]);
@@ -907,5 +947,714 @@ describe("CloudBalance Frontend Components & Pages", () => {
       "valid-admin-token",
       expect.objectContaining({ arming_delay_sec: 10 })
     );
+  });
+
+  it("Phase 2: OpsCenterPage switches between 'MILP and RR' and 'MILP vs RR' (paired), shows expected total time, and calls startPairedAdminTest", async () => {
+    const api = await import("../lib/api");
+    sessionStorage.setItem("cb_admin_token", "valid-admin-token");
+    render(
+      <MemoryRouter
+        initialEntries={["/ops"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <OpsCenterPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /MILP and RR/i })).toBeInTheDocument();
+    });
+    const pairedBtn = screen.getByRole("button", { name: /MILP vs RR/i });
+    fireEvent.click(pairedBtn);
+
+    // Paired controls appear with defaults: cooldown=20, repeats=3, order=alternate + expected total time + built-in fixed workload badge
+    expect((screen.getByLabelText(/Cooldown \(s\)/i) as HTMLInputElement).value).toBe("20");
+    expect((screen.getByLabelText(/Repeats \(N\)/i) as HTMLInputElement).value).toBe("3");
+    expect((screen.getByLabelText(/Phase Order/i) as HTMLSelectElement).value).toBe("alternate");
+    expect(screen.getByTestId("ops-expected-total-time")).toHaveTextContent(/Expected total:/i);
+    expect(screen.getByTestId("ops-paired-workload-note")).toHaveTextContent(
+      /server-side fixed workload/i
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Start$/i }));
+    });
+    await waitFor(() => {
+      expect(vi.mocked(api.startPairedAdminTest)).toHaveBeenCalledTimes(1);
+    });
+    expect(vi.mocked(api.startPairedAdminTest)).toHaveBeenCalledWith(
+      "valid-admin-token",
+      expect.objectContaining({
+        cooldown_s: 20,
+        order: "alternate",
+        repeats: 3,
+        load_source: "simulator",
+      })
+    );
+  });
+
+  it("Phase 2: SummaryComparisonPanel displays separate Balance table (MILP | RR | Better | Difference %), validity badges, verdict, and Speed/reliability informational table", () => {
+    render(
+      <SummaryComparisonPanel
+        summaryRows={[
+          {
+            test_id: "p0-milp",
+            mode: "milp",
+            seed: "42",
+            duration_s: "30",
+            lambda_per_client: "3",
+            heavy_ratio: "0.5",
+            requests: "90",
+            failed: "0",
+            avg_ms: "140.0",
+            p50_ms: "120.0",
+            p95_ms: "240.0",
+            max_ms: "300.0",
+            max_queue_ms: "30.0",
+            throughput_rps: "3.0",
+            worker1_busy_ms: "1000",
+            worker2_busy_ms: "1000",
+            worker3_busy_ms: "1000",
+            busy_time_stddev: "40.0",
+            clients_seen: "2",
+            ok_count: "90",
+            rejected_503_count: "0",
+            rejection_rate_pct: "0",
+            goodput_rps: "3.0",
+            pair_id: "pair-abc",
+            pair_index: "0",
+            phase_order: "milp_first",
+          },
+          {
+            test_id: "p0-rr",
+            mode: "round_robin",
+            seed: "42",
+            duration_s: "30",
+            lambda_per_client: "3",
+            heavy_ratio: "0.5",
+            requests: "90",
+            failed: "0",
+            avg_ms: "110.0",
+            p50_ms: "100.0",
+            p95_ms: "190.0",
+            max_ms: "250.0",
+            max_queue_ms: "45.0",
+            throughput_rps: "3.0",
+            worker1_busy_ms: "1200",
+            worker2_busy_ms: "900",
+            worker3_busy_ms: "900",
+            busy_time_stddev: "141.4",
+            clients_seen: "2",
+            ok_count: "90",
+            rejected_503_count: "0",
+            rejection_rate_pct: "0",
+            goodput_rps: "3.0",
+            pair_id: "pair-abc",
+            pair_index: "0",
+            phase_order: "milp_first",
+          },
+        ]}
+        pairedResults={{
+          pair_id: "pair-abc",
+          aborted: false,
+          status: "evaluated",
+          verdict: "RR better balanced",
+          valid_pair_count: 3,
+          invalid_pair_count: 1,
+          min_valid_pairs: 3,
+          milp_field_wins: 2,
+          rr_field_wins: 5,
+          field_ties: 0,
+          correlation_note:
+            "cpu_stddev_mean and cpu_imbalance_mean are strongly related, so the 7 fields are not 7 independent signals.",
+          latency_note: "MILP optimizes load balance, not latency.",
+          fields: {
+            cpu_stddev_mean: {
+              label: "CPU StdDev Mean (%)",
+              milp_mean: 9.0,
+              rr_mean: 5.0,
+              mean_pct_diff: 80.0,
+              winner: "RR",
+              milp_pairs_won: 0,
+              rr_pairs_won: 3,
+              ties: 0,
+            },
+            cpu_peak_max: {
+              label: "CPU Peak Max (%)",
+              milp_mean: 50.0,
+              rr_mean: 40.0,
+              mean_pct_diff: 25.0,
+              winner: "RR",
+              milp_pairs_won: 0,
+              rr_pairs_won: 3,
+              ties: 0,
+            },
+            cpu_imbalance_mean: {
+              label: "CPU Imbalance Mean (%)",
+              milp_mean: 18.0,
+              rr_mean: 10.0,
+              mean_pct_diff: 80.0,
+              winner: "RR",
+              milp_pairs_won: 0,
+              rr_pairs_won: 3,
+              ties: 0,
+            },
+            busy_time_cv: {
+              label: "Worker Busy Time CV",
+              milp_mean: 0.25,
+              rr_mean: 0.12,
+              mean_pct_diff: 108.33,
+              winner: "RR",
+              milp_pairs_won: 0,
+              rr_pairs_won: 3,
+              ties: 0,
+            },
+            heavy_count_spread: {
+              label: "Heavy Task Spread",
+              milp_mean: 6.0,
+              rr_mean: 2.0,
+              mean_pct_diff: 200.0,
+              winner: "RR",
+              milp_pairs_won: 0,
+              rr_pairs_won: 3,
+              ties: 0,
+            },
+            task_count_spread: {
+              label: "Task Count Spread",
+              milp_mean: 1.0,
+              rr_mean: 3.0,
+              mean_pct_diff: -66.67,
+              winner: "MILP",
+              milp_pairs_won: 3,
+              rr_pairs_won: 0,
+              ties: 0,
+            },
+            max_queue_ms: {
+              label: "Max Queue Wait (ms)",
+              milp_mean: 30.0,
+              rr_mean: 45.0,
+              mean_pct_diff: -33.33,
+              winner: "MILP",
+              milp_pairs_won: 3,
+              rr_pairs_won: 0,
+              ties: 0,
+            },
+          },
+          informational: {
+            avg_ms: { label: "Avg Latency (ok only, ms)", lower_is_better: true, milp_mean: 155.5, rr_mean: 112.25, pct_diff: 38.53 },
+            p50_ms: { label: "P50 Latency (ok only, ms)", lower_is_better: true, milp_mean: 130.0, rr_mean: 98.0, pct_diff: 32.65 },
+            p95_ms: { label: "P95 Latency (ok only, ms)", lower_is_better: true, milp_mean: 260.0, rr_mean: 205.0, pct_diff: 26.83 },
+            failed: { label: "Failed Requests (count)", lower_is_better: true, milp_mean: 0, rr_mean: 1, pct_diff: -100.0 },
+            rejected_503_count: { label: "503 Rejections (count)", lower_is_better: true, milp_mean: 0, rr_mean: 1, pct_diff: -100.0 },
+            rejection_rate_pct: { label: "503 Rejection Rate (%)", lower_is_better: true, milp_mean: 0.0, rr_mean: 1.1, pct_diff: -100.0 },
+            goodput_rps: { label: "Goodput (ok/s)", lower_is_better: false, milp_mean: 3.1, rr_mean: 2.95, pct_diff: 5.08 },
+            throughput_rps: { label: "Throughput (req/s)", lower_is_better: false, milp_mean: 3.1, rr_mean: 3.0, pct_diff: 3.33 },
+            busy_time_stddev: { label: "Busy-Time Std-Dev (ms)", lower_is_better: true, milp_mean: 42.0, rr_mean: 135.0, pct_diff: -68.89 },
+          },
+          pairs: [
+            { pair_index: 0, phase_order: "milp_first", valid: true, invalid_reasons: [], verdict: "RR better balanced" },
+            { pair_index: 1, phase_order: "rr_first", valid: true, invalid_reasons: [], verdict: "RR better balanced" },
+            { pair_index: 2, phase_order: "milp_first", valid: true, invalid_reasons: [], verdict: "RR better balanced" },
+            { pair_index: 3, phase_order: "rr_first", valid: false, invalid_reasons: ["aborted"], verdict: null },
+          ],
+        }}
+        summaryError={null}
+        onRefresh={() => {}}
+        onDownload={() => {}}
+      />
+    );
+
+    expect(screen.getByText(/Balance \(verdict\)/i)).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "Better" })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: "Difference %" })).toBeInTheDocument();
+    expect(screen.getByTestId("balance-verdict-badge")).toHaveTextContent(/RR better balanced/i);
+    expect(screen.getAllByText(/^VALID$/i).length).toBe(3);
+    expect(screen.getAllByText(/^INVALID$/i).length).toBe(1);
+    expect(
+      screen.getByText(/Speed and reliability \(informational, not part of balance verdict\)/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/155\.50 ms/i)).toBeInTheDocument();
+    expect(screen.getByText(/112\.25 ms/i)).toBeInTheDocument();
+    expect(screen.getByText(/MILP optimizes load balance, not latency\./i)).toBeInTheDocument();
+  });
+
+  it("Phase 2: ClientLoadPage replays server-frozen schedule from /test/plan identically across phases and pauses cleanly during cooldown", async () => {
+    const api = await import("../lib/api");
+    vi.useFakeTimers();
+    const baseMs = 1795900000000;
+    vi.setSystemTime(baseMs);
+
+    vi.mocked(api.submitContractTask).mockResolvedValue({
+      result: { ok: true },
+      assigned_worker: "worker-1",
+      queue_ms: 0.5,
+      exec_ms: 1.0,
+      total_ms: 1.5,
+    });
+    vi.mocked(api.fetchTestPlan).mockImplementation(async () => ({
+      paired: true,
+      pair_id: "pair-xyz",
+      pair_index: 0,
+      phase_index: 0,
+      test_id: "t-p1",
+      mode: "milp",
+      seed: 42,
+      start_at: baseMs / 1000 + 1,
+      duration_s: 3,
+      planned_light: 1,
+      planned_heavy: 1,
+      schedule: [
+        { offset_ms: 100, task_type: "heavy" },
+        { offset_ms: 300, task_type: "light" },
+      ],
+    }));
+    vi.mocked(api.fetchTestStatus).mockResolvedValue({
+      state: "armed",
+      test_mode: "paired",
+      pair_id: "pair-xyz",
+      pair_index: 0,
+      total_pairs: 2,
+      phase_index: 0,
+      total_phases: 4,
+      phase_order: "milp_first",
+      test_id: "t-p1",
+      mode: "milp",
+      start_at: baseMs / 1000 + 1,
+      duration_s: 3,
+      seed: 42,
+      lambda_per_client: 3,
+      heavy_ratio: 0.5,
+      server_time: baseMs / 1000,
+      sent: 0,
+      ok: 0,
+      failed: 0,
+    });
+
+    window.history.pushState({}, "", "/client?id=paired-c1");
+    render(
+      <MemoryRouter
+        initialEntries={["/client?id=paired-c1"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <ClientLoadPage />
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    const phase1Types = vi.mocked(api.submitContractTask).mock.calls.map((c) => c[0].task_type);
+    expect(phase1Types).toEqual(["heavy", "light"]);
+
+    // Transition to cooldown -> client pauses without disabling sync
+    vi.mocked(api.fetchTestStatus).mockResolvedValue({
+      state: "cooldown",
+      test_mode: "paired",
+      pair_id: "pair-xyz",
+      pair_index: 0,
+      total_pairs: 2,
+      phase_index: 0,
+      total_phases: 4,
+      cooldown_remaining_s: 20,
+      server_time: Date.now() / 1000,
+      sent: 0,
+      ok: 0,
+      failed: 0,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Stopped");
+    expect(screen.getByText(/Cooldown between phases/i)).toBeInTheDocument();
+
+    // Phase 2 arms with new test_id and identical frozen schedule
+    const p2StartSec = Date.now() / 1000 + 1;
+    vi.mocked(api.fetchTestPlan).mockImplementation(async () => ({
+      paired: true,
+      pair_id: "pair-xyz",
+      pair_index: 0,
+      phase_index: 1,
+      test_id: "t-p2",
+      mode: "round_robin",
+      seed: 42,
+      start_at: p2StartSec,
+      duration_s: 3,
+      planned_light: 1,
+      planned_heavy: 1,
+      schedule: [
+        { offset_ms: 100, task_type: "heavy" },
+        { offset_ms: 300, task_type: "light" },
+      ],
+    }));
+    vi.mocked(api.fetchTestStatus).mockResolvedValue({
+      state: "armed",
+      test_mode: "paired",
+      pair_id: "pair-xyz",
+      pair_index: 0,
+      total_pairs: 2,
+      phase_index: 1,
+      total_phases: 4,
+      phase_order: "milp_first",
+      test_id: "t-p2",
+      mode: "round_robin",
+      start_at: p2StartSec,
+      duration_s: 3,
+      seed: 42,
+      lambda_per_client: 3,
+      heavy_ratio: 0.5,
+      server_time: Date.now() / 1000,
+      sent: 0,
+      ok: 0,
+      failed: 0,
+    });
+
+    vi.mocked(api.submitContractTask).mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3200);
+    });
+    const phase2Types = vi.mocked(api.submitContractTask).mock.calls.map((c) => c[0].task_type);
+    expect(phase2Types).toEqual(["heavy", "light"]);
+  });
+
+  it("Phase 2B: ClientLoadPage automatically pauses during server-side fixed MILP vs RR (load_source='simulator') and sends zero tasks", async () => {
+    const api = await import("../lib/api");
+    vi.useFakeTimers();
+    const baseMs = 1795900500000;
+    vi.setSystemTime(baseMs);
+
+    vi.mocked(api.submitContractTask).mockClear();
+    vi.mocked(api.fetchTestPlan).mockClear();
+    vi.mocked(api.fetchTestStatus).mockResolvedValue({
+      state: "running",
+      test_mode: "paired",
+      load_source: "simulator",
+      pair_id: "pair-fixed-1",
+      pair_index: 0,
+      total_pairs: 3,
+      phase_index: 0,
+      total_phases: 6,
+      phase_order: "milp_first",
+      test_id: "t-sim-1",
+      mode: "milp",
+      start_at: baseMs / 1000,
+      duration_s: 30,
+      seed: 42,
+      lambda_per_client: 3,
+      heavy_ratio: 0.5,
+      server_time: baseMs / 1000,
+      sent: 10,
+      ok: 10,
+      failed: 0,
+    });
+
+    window.history.pushState({}, "", "/client?id=idle-browser");
+    render(
+      <MemoryRouter
+        initialEntries={["/client?id=idle-browser"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <ClientLoadPage />
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+
+    expect(vi.mocked(api.fetchTestPlan)).not.toHaveBeenCalled();
+    expect(vi.mocked(api.submitContractTask)).not.toHaveBeenCalled();
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Stopped");
+    expect(screen.getByText(/server-side fixed workload/i)).toBeInTheDocument();
+  });
+
+  it("Paired Load Source: OpsCenterPage defaults MILP vs RR to external clients when synced /client tabs are ready and guards 0-client external starts", async () => {
+    const api = await import("../lib/api");
+    vi.mocked(api.startPairedAdminTest).mockClear();
+    vi.mocked(api.fetchRegisteredClients).mockResolvedValue({
+      count: 3,
+      clients: ["client-1", "client-2", "client-3"],
+      window_sec: 10,
+    });
+    sessionStorage.setItem("cb_admin_token", "valid-admin-token");
+    render(
+      <MemoryRouter
+        initialEntries={["/ops"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <OpsCenterPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("ops-clients-ready")).toHaveTextContent(/Clients Ready:\s*3/i);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /MILP vs RR/i }));
+
+    // Load Source selector appears and auto-selects 'external' because 3 /client portals are ready
+    const loadSourceSelect = screen.getByLabelText(/Load Source/i) as HTMLSelectElement;
+    expect(loadSourceSelect.value).toBe("external");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Start$/i }));
+    });
+    await waitFor(() => {
+      expect(vi.mocked(api.startPairedAdminTest)).toHaveBeenCalledTimes(1);
+    });
+    expect(vi.mocked(api.startPairedAdminTest)).toHaveBeenCalledWith(
+      "valid-admin-token",
+      expect.objectContaining({
+        load_source: "external",
+        repeats: 3,
+        order: "alternate",
+      })
+    );
+  });
+
+  it("Paired Load Source: OpsCenterPage blocks starting MILP vs RR with External Clients when 0 synced clients are ready", async () => {
+    const api = await import("../lib/api");
+    vi.mocked(api.startPairedAdminTest).mockClear();
+    vi.mocked(api.fetchRegisteredClients).mockResolvedValue({
+      count: 0,
+      clients: [],
+      window_sec: 10,
+    });
+    sessionStorage.setItem("cb_admin_token", "valid-admin-token");
+    render(
+      <MemoryRouter
+        initialEntries={["/ops"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <OpsCenterPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /MILP vs RR/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /MILP vs RR/i }));
+
+    const loadSourceSelect = screen.getByLabelText(/Load Source/i) as HTMLSelectElement;
+    expect(loadSourceSelect.value).toBe("simulator");
+    fireEvent.change(loadSourceSelect, { target: { value: "external" } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Start$/i }));
+    });
+    expect(vi.mocked(api.startPairedAdminTest)).not.toHaveBeenCalled();
+    expect(screen.getByText(/Open at least 1 \/client tab/i)).toBeInTheDocument();
+  });
+
+  it("ClientLoadPage Sync mode reflects live admin rate (e.g. 5) and heavy/mixed task type instead of stale default 3/light", async () => {
+    const api = await import("../lib/api");
+    vi.mocked(api.fetchTestStatus).mockResolvedValue({
+      state: "armed",
+      test_id: "sync-truth-1",
+      mode: "milp",
+      start_at: Date.now() / 1000 + 30,
+      duration_s: 30,
+      seed: 42,
+      lambda_per_client: 5,
+      heavy_ratio: 0.5,
+      server_time: Date.now() / 1000,
+      sent: 0,
+      ok: 0,
+      failed: 0,
+    });
+
+    window.history.pushState({}, "", "/client?id=truth-c1");
+    render(
+      <MemoryRouter
+        initialEntries={["/client?id=truth-c1"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <ClientLoadPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      const rateInput = screen.getByLabelText(/Tasks per second/i) as HTMLInputElement;
+      expect(rateInput.value).toBe("5");
+    });
+    const typeSelect = screen.getByLabelText(/Task type/i) as HTMLSelectElement;
+    expect(typeSelect.value).toBe("mixed");
+    expect(typeSelect.selectedOptions[0]?.textContent).toMatch(/50% heavy/i);
+  });
+
+  it("SummaryComparisonPanel collapses raw CSV run history by default and expands newest-first on click", () => {
+    const rows: TestSummaryRow[] = Array.from({ length: 12 }, (_, idx) => ({
+      test_id: `t-hist-${idx + 1}`,
+      mode: idx % 2 === 0 ? "milp" : "round_robin",
+      seed: "42",
+      duration_s: "30",
+      lambda_per_client: "3",
+      heavy_ratio: "0.5",
+      requests: "90",
+      failed: "0",
+      avg_ms: "120.0",
+      p50_ms: "110.0",
+      p95_ms: "210.0",
+      max_ms: "300.0",
+      max_queue_ms: "20.0",
+      throughput_rps: "3.0",
+      worker1_busy_ms: "1000",
+      worker2_busy_ms: "1000",
+      worker3_busy_ms: "1000",
+      busy_time_stddev: "40.0",
+      clients_seen: "3",
+    }));
+
+    render(
+      <SummaryComparisonPanel
+        summaryRows={rows}
+        summaryError={null}
+        onRefresh={() => {}}
+        onDownload={() => {}}
+      />
+    );
+
+    // Raw CSV rows are hidden by default so the bottom of the Admin screen stays clean
+    expect(screen.queryByText("t-hist-1")).not.toBeInTheDocument();
+    expect(screen.queryByText("t-hist-12")).not.toBeInTheDocument();
+
+    const toggleBtn = screen.getByTestId("toggle-run-history");
+    expect(toggleBtn).toHaveTextContent(/Show Run History \(12 runs\)/i);
+
+    fireEvent.click(toggleBtn);
+    // Shows latest 10 newest-first (t-hist-12 visible, oldest t-hist-1 behind "Show all")
+    expect(screen.getByText("t-hist-12")).toBeInTheDocument();
+    expect(screen.queryByText("t-hist-1")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Show all 12 runs/i }));
+    expect(screen.getByText("t-hist-1")).toBeInTheDocument();
+  });
+
+  it("Header shows neutral dash instead of false OR-Tools MILP when snapshot is null", () => {
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <Header snapshot={null} connectionState="DISCONNECTED" isStale={false} />
+      </MemoryRouter>
+    );
+    expect(screen.getByTestId("active-scheduler-pill")).toHaveTextContent("—");
+  });
+
+  it("ClientLoadPage stays stopped after clicking Stop while Armed and omits out-of-range client_rate (>10)", async () => {
+    const api = await import("../lib/api");
+    vi.useFakeTimers();
+    const baseMs = 1795901000000;
+    vi.setSystemTime(baseMs);
+    vi.mocked(api.submitContractTask).mockClear();
+
+    vi.mocked(api.fetchTestStatus).mockResolvedValue({
+      state: "armed",
+      test_id: "arm-stop-1",
+      mode: "milp",
+      start_at: baseMs / 1000 + 20,
+      duration_s: 30,
+      seed: 42,
+      lambda_per_client: 15,
+      heavy_ratio: 1,
+      server_time: baseMs / 1000,
+      sent: 0,
+      ok: 0,
+      failed: 0,
+    });
+
+    window.history.pushState({}, "", "/client?id=arm-stop-c1");
+    render(
+      <MemoryRouter
+        initialEntries={["/client?id=arm-stop-c1"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <ClientLoadPage />
+      </MemoryRouter>
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Armed");
+
+    // Clicking Stop while Armed records test_id as handled so next 1.5s poll does NOT re-arm
+    fireEvent.click(screen.getByRole("button", { name: /^Stop$/i }));
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Stopped");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3500);
+    });
+    expect(screen.getByTestId("client-stream-badge")).toHaveTextContent("Stopped");
+
+    // Next test with lambda=15 (>10) dispatches without out-of-bounds client_rate to avoid HTTP 422
+    vi.mocked(api.fetchTestStatus).mockResolvedValue({
+      state: "running",
+      test_id: "high-rate-2",
+      mode: "milp",
+      start_at: baseMs / 1000 + 3,
+      duration_s: 10,
+      seed: 42,
+      lambda_per_client: 15,
+      heavy_ratio: 1,
+      server_time: Date.now() / 1000,
+      sent: 0,
+      ok: 0,
+      failed: 0,
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(vi.mocked(api.submitContractTask).mock.calls.length).toBeGreaterThanOrEqual(1);
+    const sentPayload = vi.mocked(api.submitContractTask).mock.calls[0][0] as unknown as Record<string, unknown>;
+    expect(sentPayload.client_rate).toBeUndefined();
+  });
+
+  it("SummaryComparisonPanel hides fake 0.00% balance rows when paired run has 0 valid pairs", () => {
+    render(
+      <SummaryComparisonPanel
+        summaryRows={[]}
+        pairedResults={{
+          pair_id: "pair-aborted",
+          aborted: true,
+          status: "insufficient_data",
+          verdict: null,
+          valid_pair_count: 0,
+          invalid_pair_count: 1,
+          min_valid_pairs: 3,
+          milp_field_wins: 0,
+          rr_field_wins: 0,
+          field_ties: 0,
+          fields: {},
+          pairs: [{ pair_index: 0, phase_order: "milp_first", valid: false, invalid_reasons: ["aborted"], verdict: null }],
+          correlation_note: "note",
+          latency_note: "MILP optimizes load balance, not latency.",
+        }}
+        summaryError={null}
+        onRefresh={() => {}}
+        onDownload={() => {}}
+      />
+    );
+    expect(
+      screen.getByText(/No valid completed pairs available for balance evaluation yet/i)
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: "Better" })).not.toBeInTheDocument();
+  });
+
+  it("OpsCenterPage shows Connecting instead of false Worker Nodes Offline before first telemetry snapshot", async () => {
+    const api = await import("../lib/api");
+    vi.mocked(api.fetchSnapshotFallback).mockImplementationOnce(() => new Promise(() => {}));
+    sessionStorage.setItem("cb_admin_token", "valid-admin-token");
+    render(
+      <MemoryRouter
+        initialEntries={["/ops"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <OpsCenterPage />
+      </MemoryRouter>
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/Connecting to live cluster telemetry/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Worker Nodes Offline/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^OFFLINE$/)).not.toBeInTheDocument();
   });
 });

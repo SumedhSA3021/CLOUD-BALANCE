@@ -1,6 +1,8 @@
 /** Strict TypeScript data contracts mirroring CloudBalance /api/v1 Pydantic schemas. */
 
 export type TaskType =
+  | "LIGHT"
+  | "HEAVY"
   | "CPU_INTENSIVE"
   | "MEMORY_INTENSIVE"
   | "BALANCED_COMPUTE"
@@ -8,10 +10,7 @@ export type TaskType =
 
 export type WorkerStatus = "HEALTHY" | "MODERATE" | "CRITICAL";
 
-export type SchedulerName =
-  | "ortools_milp"
-  | "round_robin"
-  | "least_connections";
+export type SchedulerName = "ortools_milp" | "round_robin";
 
 export interface WorkerSnapshotItem {
   worker_id: string;
@@ -70,19 +69,6 @@ export interface ClusterSnapshot {
   degraded_warning: string | null;
 }
 
-export interface TaskSubmissionResponse {
-  accepted: boolean;
-  task_id: string;
-  client_id: string;
-  task_type: TaskType;
-  cpu_demand_pct: number;
-  mem_demand_mb: number;
-  duration_sec: number;
-  matrix_dim: number;
-  queue_depth: number;
-  queued_at: string;
-}
-
 export interface SchedulerBenchmarkMetrics {
   scheduler: string;
   total_tasks: number;
@@ -113,11 +99,5 @@ export interface BenchmarkRun {
   created_at: string;
   results: Record<string, SchedulerBenchmarkMetrics>;
   markdown_table: string;
-}
-
-export interface WorkerHistoryPoint {
-  timestampLabel: string;
-  cpuByWorker: Record<string, number>;
-  memByWorker: Record<string, number>;
 }
 

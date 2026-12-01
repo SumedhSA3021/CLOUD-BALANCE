@@ -19,8 +19,6 @@ interface HeaderProps {
   isStale: boolean;
   mode?: "admin" | "client";
   onSignOut?: () => void;
-  activeTab?: "ops" | "benchmark";
-  onTabChange?: (tab: "ops" | "benchmark") => void;
 }
 
 const SCHEDULER_LABELS: Record<string, string> = {
@@ -34,12 +32,8 @@ export const Header: React.FC<HeaderProps> = ({
   isStale,
   mode = "admin",
   onSignOut,
-  activeTab = "ops",
-  onTabChange,
 }) => {
   const location = useLocation();
-  void activeTab;
-  void onTabChange;
 
   const statusColor =
     connectionState === "CONNECTED" && !isStale
@@ -50,7 +44,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   const activeSchedulerLabel = snapshot
     ? SCHEDULER_LABELS[snapshot.active_scheduler] || snapshot.active_scheduler
-    : "OR-Tools MILP";
+    : "—";
 
   return (
     <header className="border-b border-[#E5DFD3] bg-white/95 backdrop-blur sticky top-0 z-30">
@@ -142,7 +136,9 @@ export const Header: React.FC<HeaderProps> = ({
               <Gauge className="w-3.5 h-3.5 text-[#15803D]" />
               <span className="text-[#78716C]">&Lambda; Total:</span>
               <span className="font-mono font-semibold text-[#1C1917]">
-                {snapshot ? snapshot.lambda_total.toFixed(1) : "0.0"} req/s
+                {snapshot && Number.isFinite(snapshot.lambda_total)
+                  ? `${snapshot.lambda_total.toFixed(1)} req/s`
+                  : "—"}
               </span>
             </div>
             <div className="h-3.5 w-px bg-[#E5DFD3]" />
@@ -150,14 +146,16 @@ export const Header: React.FC<HeaderProps> = ({
               <Layers className="w-3.5 h-3.5 text-[#B45309]" />
               <span className="text-[#78716C]">Queue:</span>
               <span className="font-mono font-semibold text-[#1C1917]">
-                {snapshot ? snapshot.queue_depth : 0}
+                {snapshot ? snapshot.queue_depth : "—"}
               </span>
             </div>
             <div className="h-3.5 w-px bg-[#E5DFD3]" />
             <div className="flex items-center gap-1.5">
               <span className="text-[#78716C]">Solver:</span>
               <span className="font-mono font-semibold text-[#0F5C6E]">
-                {snapshot ? snapshot.avg_solver_latency_ms.toFixed(2) : "0.00"} ms
+                {snapshot && Number.isFinite(snapshot.avg_solver_latency_ms)
+                  ? `${snapshot.avg_solver_latency_ms.toFixed(2)} ms`
+                  : "—"}
               </span>
             </div>
           </div>

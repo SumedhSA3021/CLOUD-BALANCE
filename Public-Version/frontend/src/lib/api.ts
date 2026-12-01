@@ -103,7 +103,7 @@ export interface TaskContractResponse {
 }
 
 export interface TestStatusResponse {
-  state: "idle" | "armed" | "running" | "draining";
+  state: "idle" | "armed" | "running" | "draining" | "cooldown";
   test_id?: string | null;
   mode?: string | null;
   start_at?: number | null;
@@ -116,6 +116,95 @@ export interface TestStatusResponse {
   ok?: number | null;
   failed?: number | null;
   server_time?: number | null;
+  test_mode?: "single" | "paired" | null;
+  pair_id?: string | null;
+  pair_index?: number | null;
+  total_pairs?: number | null;
+  phase_index?: number | null;
+  total_phases?: number | null;
+  phase_order?: string | null;
+  cooldown_remaining_s?: number | null;
+  cooldown_reason?: string | null;
+  expected_total_s?: number | null;
+  aborted?: boolean;
+}
+
+export interface TestPlanScheduleItem {
+  offset_ms: number;
+  task_type: "light" | "heavy";
+}
+
+export interface TestPlanResponse {
+  paired: boolean;
+  pair_id?: string;
+  pair_index?: number;
+  phase_index?: number;
+  global_phase_index?: number;
+  phase_order?: string;
+  test_id?: string;
+  mode?: string;
+  seed?: number;
+  start_at?: number | null;
+  duration_s?: number;
+  lambda_per_client?: number;
+  heavy_ratio?: number;
+  planned_light?: number;
+  planned_heavy?: number;
+  schedule?: TestPlanScheduleItem[];
+}
+
+export interface PairedBalanceFieldStat {
+  label: string;
+  milp_mean: number;
+  milp_sd?: number;
+  milp_ci95_low?: number;
+  milp_ci95_high?: number;
+  rr_mean: number;
+  rr_sd?: number;
+  rr_ci95_low?: number;
+  rr_ci95_high?: number;
+  mean_pct_diff: number | null;
+  winner: "MILP" | "RR" | "Tie";
+  milp_pairs_won: number;
+  rr_pairs_won: number;
+  ties: number;
+}
+
+export interface PairedPairSummary {
+  pair_index: number;
+  phase_order: string;
+  valid: boolean;
+  invalid_reasons: string[];
+  milp_test_id?: string | null;
+  rr_test_id?: string | null;
+  verdict: string | null;
+}
+
+export interface PairedResultsResponse {
+  pair_id: string | null;
+  aborted: boolean;
+  status: string;
+  verdict: string | null;
+  valid_pair_count: number;
+  invalid_pair_count: number;
+  min_valid_pairs: number;
+  milp_field_wins: number;
+  rr_field_wins: number;
+  field_ties: number;
+  fields: Record<string, PairedBalanceFieldStat>;
+  informational?: Record<
+    string,
+    {
+      label: string;
+      lower_is_better: boolean;
+      milp_mean: number;
+      rr_mean: number;
+      pct_diff: number | null;
+    }
+  >;
+  pairs: PairedPairSummary[];
+  correlation_note: string;
+  latency_note: string;
 }
 
 export interface TestSummaryRow {
@@ -143,6 +232,22 @@ export interface TestSummaryRow {
   other_failed_count?: string;
   rejection_rate_pct?: string;
   goodput_rps?: string;
+  milp_fallback_count?: string;
+  cpu_stddev_mean?: string;
+  cpu_peak_max?: string;
+  cpu_imbalance_mean?: string;
+  busy_time_cv?: string;
+  heavy_count_spread?: string;
+  task_count_spread?: string;
+  tasks_w1?: string;
+  tasks_w2?: string;
+  tasks_w3?: string;
+  heavy_w1?: string;
+  heavy_w2?: string;
+  heavy_w3?: string;
+  pair_id?: string;
+  pair_index?: string;
+  phase_order?: string;
 }
 
 export async function submitContractTask(
@@ -205,6 +310,50 @@ export async function startAdminTest(
   });
 }
 
+export async function fetchTestPlan(
+  clientId: string
+): Promise<TestPlanResponse> {
+  const params = new URLSearchParams({ client_id: clientId });
+  return requestJson<TestPlanResponse>(`/test/plan?${params.toString()}`);
+}
+
+export async function startPairedAdminTest(
+  token: string,
+  payload: {
+    duration_s: number;
+    cooldown_s: number;
+    order: "milp_first" | "rr_first" | "alternate";
+    repeats: number;
+    lambda_per_client: number;
+    heavy_ratio: number;
+    seed: number;
+    load_source?: string;
+    arming_delay_sec?: number;
+    idle_cpu_threshold_pct?: number;
+  }
+): Promise<TestStatusResponse> {
+  return requestJson<TestStatusResponse>("/admin/test/paired/start", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchPairedResults(
+  token: string,
+  pairId?: string
+): Promise<PairedResultsResponse> {
+  const suffix = pairId ? `?pair_id=${encodeURIComponent(pairId)}` : "";
+  return requestJson<PairedResultsResponse>(`/admin/test/paired/results${suffix}`, {
+    method: "GET",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+}
+
 export async function stopAdminTest(
   token: string
 ): Promise<TestStatusResponse> {
@@ -229,7 +378,7 @@ export async function fetchStatsSummary(
 
 export async function downloadStatsFile(
   token: string,
-  file: "summary" | "log" = "summary",
+  file: "summary" | "log" | "samples" = "summary",
   excludeNone = false
 ): Promise<void> {
   const extra = file === "log" && excludeNone ? "&exclude_none=true" : "";
@@ -245,7 +394,12 @@ export async function downloadStatsFile(
   const url = window.URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = file === "log" ? "test_log.csv" : "test_summary.csv";
+  a.download =
+    file === "log"
+      ? "test_log.csv"
+      : file === "samples"
+        ? "worker_samples.csv"
+        : "test_summary.csv";
   document.body.appendChild(a);
   a.click();
   a.remove();

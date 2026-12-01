@@ -5,8 +5,8 @@ import { useAdminAuth } from "../context/AdminAuthContext";
 import { useWebSocket } from "../hooks/useWebSocket";
 
 export const DashboardPage: React.FC = () => {
-  const { snapshot, connectionState, isStale, error } = useWebSocket();
-  const { logout } = useAdminAuth();
+  const { token, logout } = useAdminAuth();
+  const { snapshot, connectionState, isStale, error } = useWebSocket(token, logout);
 
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-[#1C1917] flex flex-col font-sans">

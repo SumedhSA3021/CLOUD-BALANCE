@@ -1,12 +1,11 @@
-/** WebSocket hook with exponential backoff reconnect, stale-data detection, and 60-point rolling history. */
+/** WebSocket hook with exponential backoff reconnect and stale-data detection. */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, fetchSnapshotFallback } from "../lib/api";
-import type { ClusterSnapshot, WorkerHistoryPoint } from "../lib/types";
+import type { ClusterSnapshot } from "../lib/types";
 
 export type ConnectionState = "CONNECTING" | "CONNECTED" | "RECONNECTING" | "DISCONNECTED";
 
-const MAX_HISTORY_POINTS = 60;
 const STALE_THRESHOLD_MS = 4500;
 
 function resolveWsUrl(token: string): string {
@@ -29,7 +28,6 @@ function resolveWsUrl(token: string): string {
 
 export interface UseClusterWebSocketResult {
   snapshot: ClusterSnapshot | null;
-  history: WorkerHistoryPoint[];
   connectionState: ConnectionState;
   isStale: boolean;
   error: string | null;
@@ -41,7 +39,6 @@ export function useWebSocket(
   onUnauthorized?: () => void
 ): UseClusterWebSocketResult {
   const [snapshot, setSnapshot] = useState<ClusterSnapshot | null>(null);
-  const [history, setHistory] = useState<WorkerHistoryPoint[]>([]);
   const [connectionState, setConnectionState] = useState<ConnectionState>(
     token ? "CONNECTING" : "DISCONNECTED"
   );
@@ -61,27 +58,6 @@ export function useWebSocket(
     setIsStale(false);
     setError(null);
     setSnapshot(incoming);
-
-    const timeLabel = new Date(incoming.timestamp).toLocaleTimeString([], {
-      hour12: false,
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-
-    const cpuByWorker: Record<string, number> = {};
-    const memByWorker: Record<string, number> = {};
-    for (const w of incoming.workers) {
-      cpuByWorker[w.worker_id] = w.cpu_percent;
-      memByWorker[w.worker_id] = w.memory_percent;
-    }
-
-    setHistory((prev) => {
-      const next = [...prev, { timestampLabel: timeLabel, cpuByWorker, memByWorker }];
-      return next.length > MAX_HISTORY_POINTS
-        ? next.slice(next.length - MAX_HISTORY_POINTS)
-        : next;
-    });
   }, []);
 
   const refreshNow = useCallback(async () => {
@@ -186,7 +162,6 @@ export function useWebSocket(
 
   return {
     snapshot,
-    history,
     connectionState,
     isStale,
     error,
