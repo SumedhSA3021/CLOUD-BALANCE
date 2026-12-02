@@ -4,7 +4,6 @@ import { AdminAuthGate } from "./components/AdminAuthGate";
 import { AdminAuthProvider } from "./context/AdminAuthContext";
 import { DashboardPage } from "./pages/DashboardPage";
 import { OpsCenterPage } from "./pages/OpsCenterPage";
-import { PublicTasksPage } from "./pages/PublicTasksPage";
 import { ClientLoadPage } from "./pages/ClientLoadPage";
 
 export const App: React.FC = () => {
@@ -12,7 +11,7 @@ export const App: React.FC = () => {
     <AdminAuthProvider>
       <BrowserRouter>
         <Routes>
-          <Route path="/" element={<PublicTasksPage />} />
+          <Route path="/" element={<Navigate to="/client" replace />} />
           <Route path="/client" element={<ClientLoadPage />} />
           <Route
             path="/ops"
@@ -38,7 +37,7 @@ export const App: React.FC = () => {
               </AdminAuthGate>
             }
           />
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<Navigate to="/client" replace />} />
         </Routes>
       </BrowserRouter>
     </AdminAuthProvider>

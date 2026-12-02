@@ -8,7 +8,6 @@ import type { TestSummaryRow } from "../lib/api";
 import { ClientLoadPage, sampleExponentialGapMs } from "../pages/ClientLoadPage";
 import { DashboardPage } from "../pages/DashboardPage";
 import { OpsCenterPage } from "../pages/OpsCenterPage";
-import { PublicTasksPage } from "../pages/PublicTasksPage";
 import { buildHeavyHashRequest, buildLightCgpaRequest } from "../lib/taskPayloads";
 import type { ClusterSnapshot, WorkerSnapshotItem } from "../lib/types";
 
@@ -188,24 +187,16 @@ describe("CloudBalance Frontend Components & Pages", () => {
     expect(screen.getByText(/12.5 req\/s/i)).toBeInTheDocument();
   });
 
-  it("does not expose Admin links or CSV download controls on PublicTasksPage (/)", () => {
-    render(
-      <MemoryRouter
-        initialEntries={["/"]}
-        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
-      >
-        <PublicTasksPage />
-      </MemoryRouter>
-    );
-
-    expect(screen.getByText(/Workload Portal/i)).toBeInTheDocument();
-    expect(screen.getByText(/Task Portal/i)).toBeInTheDocument();
-    expect(screen.queryByText(/Client Portal/i)).not.toBeInTheDocument();
+  it("redirects root (/) directly to /client with Task Portal completely removed", async () => {
+    window.history.pushState({}, "", "/");
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Client Load Generator/i)).toBeInTheDocument();
+    });
+    expect(window.location.pathname).toBe("/client");
+    expect(screen.queryByText(/Task Portal/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /\/ops/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /Benchmark/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /Ops Center/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/test_summary\.csv/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/test_log\.csv/i)).not.toBeInTheDocument();
   });
 
   it("renders ClientLoadPage publicly at /client without redirecting or exposing admin controls", async () => {
@@ -259,6 +250,8 @@ describe("CloudBalance Frontend Components & Pages", () => {
     });
     const tokenInput = screen.getByLabelText(/Admin Token/i) as HTMLInputElement;
     expect(tokenInput.value).toBe("");
+    expect(screen.queryByText(/Task Portal/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Task Portal/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/Test Controls/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/test_summary\.csv/i)).not.toBeInTheDocument();
     expect(screen.queryByText("worker-1")).not.toBeInTheDocument();
@@ -333,11 +326,32 @@ describe("CloudBalance Frontend Components & Pages", () => {
     expect(screen.queryByLabelText(/Cluster Runtime Control Panel/i)).not.toBeInTheDocument();
   });
 
-  it("renders Ops Center (/ops) with live worker telemetry, OVERLOADED badge, graphs, and MILP vs RR comparison table", async () => {
+  it("renders Ops Center (/ops) with live telemetry, hides historical CSV runs, and shows strictly one table for current session runs only", async () => {
     const { fetchSnapshotFallback, fetchStatsSummary, fetchTestStatus } = await import("../lib/api");
     vi.mocked(fetchStatsSummary).mockResolvedValue([
       {
-        test_id: "test-milp-1",
+        test_id: "test-old-prev",
+        mode: "round_robin",
+        seed: "42",
+        duration_s: "30",
+        lambda_per_client: "3",
+        heavy_ratio: "0.3",
+        requests: "100",
+        failed: "2",
+        avg_ms: "150.0",
+        p50_ms: "140.0",
+        p95_ms: "250.0",
+        max_ms: "300.0",
+        max_queue_ms: "25.0",
+        throughput_rps: "3.33",
+        worker1_busy_ms: "6000.0",
+        worker2_busy_ms: "3000.0",
+        worker3_busy_ms: "3000.0",
+        busy_time_stddev: "1414.21",
+        clients_seen: "3",
+      },
+      {
+        test_id: "test-live",
         mode: "milp",
         seed: "42",
         duration_s: "30",
@@ -357,30 +371,10 @@ describe("CloudBalance Frontend Components & Pages", () => {
         busy_time_stddev: "81.65",
         clients_seen: "3",
       },
-      {
-        test_id: "test-rr-1",
-        mode: "round_robin",
-        seed: "42",
-        duration_s: "30",
-        lambda_per_client: "3",
-        heavy_ratio: "0.3",
-        requests: "100",
-        failed: "2",
-        avg_ms: "150.0",
-        p50_ms: "140.0",
-        p95_ms: "250.0",
-        max_ms: "300.0",
-        max_queue_ms: "25.0",
-        throughput_rps: "3.33",
-        worker1_busy_ms: "6000.0",
-        worker2_busy_ms: "3000.0",
-        worker3_busy_ms: "3000.0",
-        busy_time_stddev: "1414.21",
-      },
     ]);
     vi.mocked(fetchTestStatus).mockResolvedValue({ state: "running", test_id: "test-live", mode: "milp", sent: 5, ok: 5, failed: 0 });
     sessionStorage.setItem("cb_admin_token", "valid-admin-token");
-    render(
+    const { container } = render(
       <MemoryRouter
         initialEntries={["/ops"]}
         future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
@@ -399,58 +393,16 @@ describe("CloudBalance Frontend Components & Pages", () => {
     expect(screen.getByTestId("mock-bar-chart")).toBeInTheDocument();
     expect(screen.getByRole("combobox")).toBeDisabled();
     await waitFor(() => {
-      expect(screen.getByRole("columnheader", { name: "Difference %" })).toBeInTheDocument();
-      expect(screen.getByTestId("toggle-run-history")).toBeInTheDocument();
+      expect(screen.getByTestId("ops-session-results-table")).toBeInTheDocument();
     });
     expect(fetchSnapshotFallback).toHaveBeenCalledWith("valid-admin-token");
-    expect(screen.queryByText(/test-milp-1/i)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("toggle-run-history"));
-    expect(screen.getByRole("columnheader", { name: /Clients Seen/i })).toBeInTheDocument();
-    expect(screen.getByText(/test-milp-1/i)).toBeInTheDocument();
-    expect(screen.getByText(/test-rr-1/i)).toBeInTheDocument();
+    // Strictly ONE table on /ops, containing ONLY current session run (test-live), never old previous CSV run (test-old-prev)
+    expect(container.querySelectorAll("table")).toHaveLength(1);
+    expect(screen.getByTestId("ops-session-results-table")).toHaveTextContent(/test-live/i);
+    expect(screen.queryByText(/test-old-prev/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("toggle-run-history")).not.toBeInTheDocument();
     vi.mocked(fetchStatsSummary).mockResolvedValue([]);
     vi.mocked(fetchTestStatus).mockResolvedValue({ state: "idle", sent: 0, ok: 0, failed: 0 });
-  });
-
-  it("validates invalid CGPA input, handles 503 rejection, and shows clear 409 draining message on PublicTasksPage (/)", async () => {
-    const { ApiError, submitContractTask } = await import("../lib/api");
-    render(
-      <MemoryRouter
-        initialEntries={["/"]}
-        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
-      >
-        <PublicTasksPage />
-      </MemoryRouter>
-    );
-
-    // Invalid grade (>10) is rejected client-side before dispatch
-    const gradeInputs = screen.getAllByRole("spinbutton");
-    fireEvent.change(gradeInputs[1], { target: { value: "12" } });
-    fireEvent.click(screen.getByRole("button", { name: /Dispatch & Calculate CGPA/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/between 0.0 and 10.0/i)).toBeInTheDocument();
-    });
-
-    // Valid grade sends request and surfaces worker 503 rejection accurately (not '200 OK')
-    fireEvent.change(gradeInputs[1], { target: { value: "9.0" } });
-    vi.mocked(submitContractTask).mockResolvedValueOnce({
-      result: { status: "rejected_503", detail: "Worker queue full" },
-      assigned_worker: "worker-2",
-      queue_ms: 0,
-      exec_ms: 0,
-      total_ms: 5.0,
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Dispatch & Calculate CGPA/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/rejected_503/i)).toBeInTheDocument();
-    });
-
-    // HTTP 409 during draining displays clear friendly message on PublicTasksPage
-    vi.mocked(submitContractTask).mockRejectedValueOnce(new ApiError("Test is draining", 409));
-    fireEvent.click(screen.getByRole("button", { name: /Dispatch & Calculate CGPA/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/test finishing, try again in a few seconds/i)).toBeInTheDocument();
-    });
   });
 
   it("ClientLoadPage (a, b) schedules exponential Poisson arrivals around target rate, locks inputs while running, and halts cleanly on Stop", async () => {
@@ -1445,7 +1397,7 @@ describe("CloudBalance Frontend Components & Pages", () => {
     expect(screen.getByText(/Open at least 1 \/client tab/i)).toBeInTheDocument();
   });
 
-  it("ClientLoadPage Sync mode reflects live admin rate (e.g. 5) and heavy/mixed task type instead of stale default 3/light", async () => {
+  it("ClientLoadPage Sync mode reflects live admin rate (e.g. 5) without injecting a mixed task-type option", async () => {
     const api = await import("../lib/api");
     vi.mocked(api.fetchTestStatus).mockResolvedValue({
       state: "armed",
@@ -1477,11 +1429,12 @@ describe("CloudBalance Frontend Components & Pages", () => {
       expect(rateInput.value).toBe("5");
     });
     const typeSelect = screen.getByLabelText(/Task type/i) as HTMLSelectElement;
-    expect(typeSelect.value).toBe("mixed");
-    expect(typeSelect.selectedOptions[0]?.textContent).toMatch(/50% heavy/i);
+    expect(Array.from(typeSelect.options).map((o) => o.value)).toEqual(["light", "heavy"]);
+    expect(typeSelect.value).toBe("light");
   });
 
-  it("SummaryComparisonPanel collapses raw CSV run history by default and expands newest-first on click", () => {
+  it("SummaryComparisonPanel renders strictly 2 CSV buttons without worker_samples or stacking run history", () => {
+    const onDownload = vi.fn();
     const rows: TestSummaryRow[] = Array.from({ length: 12 }, (_, idx) => ({
       test_id: `t-hist-${idx + 1}`,
       mode: idx % 2 === 0 ? "milp" : "round_robin",
@@ -1509,24 +1462,207 @@ describe("CloudBalance Frontend Components & Pages", () => {
         summaryRows={rows}
         summaryError={null}
         onRefresh={() => {}}
-        onDownload={() => {}}
+        onDownload={onDownload}
       />
     );
 
-    // Raw CSV rows are hidden by default so the bottom of the Admin screen stays clean
+    // Strictly 2 CSV buttons (test_summary.csv and test_log.csv), no worker_samples.csv
+    const summaryBtn = screen.getByRole("button", { name: /test_summary\.csv/i });
+    const logBtn = screen.getByRole("button", { name: /test_log\.csv/i });
+    expect(summaryBtn).toBeInTheDocument();
+    expect(logBtn).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /worker_samples\.csv/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/worker_samples\.csv/i)).not.toBeInTheDocument();
+
+    // Stacking Run History toggle and old rows are completely removed
+    expect(screen.queryByTestId("toggle-run-history")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Show Run History/i)).not.toBeInTheDocument();
     expect(screen.queryByText("t-hist-1")).not.toBeInTheDocument();
     expect(screen.queryByText("t-hist-12")).not.toBeInTheDocument();
 
-    const toggleBtn = screen.getByTestId("toggle-run-history");
-    expect(toggleBtn).toHaveTextContent(/Show Run History \(12 runs\)/i);
+    fireEvent.click(summaryBtn);
+    fireEvent.click(logBtn);
+    expect(onDownload).toHaveBeenNthCalledWith(1, "summary");
+    expect(onDownload).toHaveBeenNthCalledWith(2, "log");
+  });
 
-    fireEvent.click(toggleBtn);
-    // Shows latest 10 newest-first (t-hist-12 visible, oldest t-hist-1 behind "Show all")
-    expect(screen.getByText("t-hist-12")).toBeInTheDocument();
-    expect(screen.queryByText("t-hist-1")).not.toBeInTheDocument();
+  it("OpsCenterPage replaces previous single test on screen (never stacks) and scopes CSV downloads to single/paired", async () => {
+    const api = await import("../lib/api");
+    const row1: TestSummaryRow = {
+      test_id: "single-run-1",
+      mode: "milp",
+      seed: "42",
+      duration_s: "30",
+      lambda_per_client: "3",
+      heavy_ratio: "0.3",
+      requests: "90",
+      failed: "0",
+      avg_ms: "110.0",
+      p50_ms: "100.0",
+      p95_ms: "180.0",
+      max_ms: "220.0",
+      max_queue_ms: "12.0",
+      throughput_rps: "3.0",
+      worker1_busy_ms: "1000",
+      worker2_busy_ms: "1000",
+      worker3_busy_ms: "1000",
+      busy_time_stddev: "20.0",
+      clients_seen: "2",
+    };
+    const row2: TestSummaryRow = {
+      ...row1,
+      test_id: "single-run-2",
+      mode: "round_robin",
+      avg_ms: "145.0",
+      busy_time_stddev: "95.0",
+    };
 
-    fireEvent.click(screen.getByRole("button", { name: /Show all 12 runs/i }));
-    expect(screen.getByText("t-hist-1")).toBeInTheDocument();
+    try {
+      vi.mocked(api.downloadStatsFile).mockClear();
+      vi.mocked(api.fetchTestStatus).mockResolvedValue({ state: "idle", sent: 0, ok: 0, failed: 0 });
+      vi.mocked(api.fetchStatsSummary).mockResolvedValue([]);
+      sessionStorage.setItem("cb_admin_token", "valid-admin-token");
+
+      render(
+        <MemoryRouter
+          initialEntries={["/ops"]}
+          future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+        >
+          <OpsCenterPage />
+        </MemoryRouter>
+      );
+
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: /^Start$/i })).not.toBeDisabled();
+      });
+
+      // Strictly 2 CSV buttons on /ops; no worker_samples.csv
+      const summaryBtn = screen.getByRole("button", { name: /test_summary\.csv/i });
+      const logBtn = screen.getByRole("button", { name: /test_log\.csv/i });
+      expect(screen.queryByRole("button", { name: /worker_samples\.csv/i })).not.toBeInTheDocument();
+      expect(screen.queryByTestId("toggle-run-history")).not.toBeInTheDocument();
+
+      fireEvent.click(summaryBtn);
+      fireEvent.click(logBtn);
+      await waitFor(() => {
+        expect(vi.mocked(api.downloadStatsFile)).toHaveBeenCalledTimes(2);
+      });
+      expect(vi.mocked(api.downloadStatsFile)).toHaveBeenNthCalledWith(
+        1,
+        "valid-admin-token",
+        "summary",
+        false,
+        "single"
+      );
+      expect(vi.mocked(api.downloadStatsFile)).toHaveBeenNthCalledWith(
+        2,
+        "valid-admin-token",
+        "log",
+        false,
+        "paired"
+      );
+
+      // Start & complete 1st single run -> shows single-run-1 (1 row)
+      vi.mocked(api.startAdminTest).mockResolvedValueOnce({
+        state: "armed",
+        test_id: "single-run-1",
+        mode: "milp",
+        sent: 0,
+        ok: 0,
+        failed: 0,
+      });
+      vi.mocked(api.fetchStatsSummary).mockResolvedValue([row1]);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /^Start$/i }));
+      });
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: /^Stop$/i })).not.toBeDisabled();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /^Stop$/i }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("ops-session-results-table")).toHaveTextContent("single-run-1");
+      });
+      expect(
+        screen.getByTestId("ops-session-results-table").querySelectorAll("tbody tr")
+      ).toHaveLength(1);
+
+      // Start & complete 2nd single run -> immediately replaces single-run-1 (strictly 1 row: single-run-2)
+      vi.mocked(api.startAdminTest).mockResolvedValueOnce({
+        state: "armed",
+        test_id: "single-run-2",
+        mode: "round_robin",
+        sent: 0,
+        ok: 0,
+        failed: 0,
+      });
+      vi.mocked(api.fetchStatsSummary).mockResolvedValue([row1, row2]);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /^Start$/i }));
+      });
+      // Immediately replaced on Start — previous test disappears
+      expect(screen.queryByText("single-run-1")).not.toBeInTheDocument();
+
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: /^Stop$/i })).not.toBeDisabled();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: /^Stop$/i }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("ops-session-results-table")).toHaveTextContent("single-run-2");
+      });
+      const rowsInTable = screen
+        .getByTestId("ops-session-results-table")
+        .querySelectorAll("tbody tr");
+      expect(rowsInTable).toHaveLength(1);
+      expect(screen.queryByText("single-run-1")).not.toBeInTheDocument();
+    } finally {
+      vi.mocked(api.fetchStatsSummary).mockResolvedValue([]);
+      vi.mocked(api.fetchTestStatus).mockResolvedValue({ state: "idle", sent: 0, ok: 0, failed: 0 });
+    }
+  });
+
+  it("BenchmarkSection scopes CSV downloads to single/paired and never exposes worker_samples.csv", async () => {
+    const api = await import("../lib/api");
+    vi.mocked(api.downloadStatsFile).mockClear();
+    sessionStorage.setItem("cb_admin_token", "valid-admin-token");
+    render(
+      <MemoryRouter
+        initialEntries={["/benchmark"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <DashboardPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /test_summary\.csv/i })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /test_log\.csv/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /worker_samples\.csv/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("toggle-run-history")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /test_summary\.csv/i }));
+    fireEvent.click(screen.getByRole("button", { name: /test_log\.csv/i }));
+    await waitFor(() => {
+      expect(vi.mocked(api.downloadStatsFile)).toHaveBeenCalledTimes(2);
+    });
+    expect(vi.mocked(api.downloadStatsFile)).toHaveBeenNthCalledWith(
+      1,
+      "valid-admin-token",
+      "summary",
+      false,
+      "single"
+    );
+    expect(vi.mocked(api.downloadStatsFile)).toHaveBeenNthCalledWith(
+      2,
+      "valid-admin-token",
+      "log",
+      false,
+      "paired"
+    );
   });
 
   it("Header shows neutral dash instead of false OR-Tools MILP when snapshot is null", () => {
@@ -1656,5 +1792,123 @@ describe("CloudBalance Frontend Components & Pages", () => {
     });
     expect(screen.queryByText(/Worker Nodes Offline/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/^OFFLINE$/)).not.toBeInTheDocument();
+  });
+
+  it("OpsCenterPage hides previous CSV runs on idle load and renders strictly 1 unified table in singleTableOnly paired mode", async () => {
+    const api = await import("../lib/api");
+    vi.mocked(api.fetchStatsSummary).mockResolvedValue([
+      {
+        test_id: "old-csv-milp",
+        mode: "milp",
+        seed: "42",
+        duration_s: "30",
+        lambda_per_client: "3",
+        heavy_ratio: "0.5",
+        requests: "90",
+        failed: "0",
+        avg_ms: "100",
+        p50_ms: "90",
+        p95_ms: "180",
+        max_ms: "220",
+        max_queue_ms: "10",
+        throughput_rps: "3",
+        worker1_busy_ms: "1000",
+        worker2_busy_ms: "1000",
+        worker3_busy_ms: "1000",
+        busy_time_stddev: "0",
+      },
+      {
+        test_id: "old-csv-rr",
+        mode: "round_robin",
+        seed: "42",
+        duration_s: "30",
+        lambda_per_client: "3",
+        heavy_ratio: "0.5",
+        requests: "90",
+        failed: "0",
+        avg_ms: "120",
+        p50_ms: "110",
+        p95_ms: "200",
+        max_ms: "250",
+        max_queue_ms: "20",
+        throughput_rps: "3",
+        worker1_busy_ms: "1200",
+        worker2_busy_ms: "900",
+        worker3_busy_ms: "900",
+        busy_time_stddev: "141",
+      },
+    ]);
+    vi.mocked(api.fetchTestStatus).mockResolvedValue({ state: "idle", sent: 0, ok: 0, failed: 0 });
+    sessionStorage.setItem("cb_admin_token", "valid-admin-token");
+    const { container, unmount } = render(
+      <MemoryRouter
+        initialEntries={["/ops"]}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <OpsCenterPage />
+      </MemoryRouter>
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/No test run in this session yet/i)).toBeInTheDocument();
+    });
+    expect(container.querySelectorAll("table")).toHaveLength(0);
+    expect(screen.queryByText(/old-csv-milp/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/old-csv-rr/i)).not.toBeInTheDocument();
+    unmount();
+
+    // Verify paired singleTableOnly mode renders strictly ONE unified table
+    const { container: pairedContainer } = render(
+      <SummaryComparisonPanel
+        singleTableOnly={true}
+        opsMode="paired"
+        summaryRows={[]}
+        pairedResults={{
+          pair_id: "pair-spot-1",
+          aborted: false,
+          status: "evaluated",
+          verdict: "MILP better balanced",
+          valid_pair_count: 3,
+          invalid_pair_count: 0,
+          min_valid_pairs: 3,
+          milp_field_wins: 5,
+          rr_field_wins: 1,
+          field_ties: 1,
+          fields: {
+            cpu_stddev_mean: { label: "CPU StdDev Mean (%)", milp_mean: 2.1, rr_mean: 4.2, mean_pct_diff: -50, winner: "MILP", milp_pairs_won: 3, rr_pairs_won: 0, ties: 0 },
+            cpu_peak_max: { label: "CPU Peak Max (%)", milp_mean: 18, rr_mean: 25, mean_pct_diff: -28, winner: "MILP", milp_pairs_won: 3, rr_pairs_won: 0, ties: 0 },
+            cpu_imbalance_mean: { label: "CPU Imbalance Mean (%)", milp_mean: 4.5, rr_mean: 9.0, mean_pct_diff: -50, winner: "MILP", milp_pairs_won: 3, rr_pairs_won: 0, ties: 0 },
+            busy_time_cv: { label: "Worker Busy Time CV", milp_mean: 0.05, rr_mean: 0.12, mean_pct_diff: -58, winner: "MILP", milp_pairs_won: 3, rr_pairs_won: 0, ties: 0 },
+            heavy_count_spread: { label: "Heavy Task Spread", milp_mean: 1, rr_mean: 4, mean_pct_diff: -75, winner: "MILP", milp_pairs_won: 3, rr_pairs_won: 0, ties: 0 },
+            task_count_spread: { label: "Task Count Spread", milp_mean: 1, rr_mean: 1, mean_pct_diff: 0, winner: "Tie", milp_pairs_won: 0, rr_pairs_won: 0, ties: 3 },
+            max_queue_ms: { label: "Max Queue Wait (ms)", milp_mean: 35, rr_mean: 30, mean_pct_diff: 16.7, winner: "RR", milp_pairs_won: 0, rr_pairs_won: 3, ties: 0 },
+          },
+          informational: {
+            avg_ms: { label: "Avg Latency", lower_is_better: true, milp_mean: 220, rr_mean: 210, pct_diff: 4.8 },
+            p50_ms: { label: "P50 Latency", lower_is_better: true, milp_mean: 200, rr_mean: 195, pct_diff: 2.6 },
+            p95_ms: { label: "P95 Latency", lower_is_better: true, milp_mean: 410, rr_mean: 450, pct_diff: -8.9 },
+            failed: { label: "Failed", lower_is_better: true, milp_mean: 0, rr_mean: 0, pct_diff: 0 },
+            rejected_503_count: { label: "503", lower_is_better: true, milp_mean: 0, rr_mean: 0, pct_diff: 0 },
+            rejection_rate_pct: { label: "503%", lower_is_better: true, milp_mean: 0, rr_mean: 0, pct_diff: 0 },
+            goodput_rps: { label: "Goodput", lower_is_better: false, milp_mean: 6.0, rr_mean: 6.0, pct_diff: 0 },
+            throughput_rps: { label: "Throughput", lower_is_better: false, milp_mean: 6.0, rr_mean: 6.0, pct_diff: 0 },
+            busy_time_stddev: { label: "Busy StdDev", lower_is_better: true, milp_mean: 50, rr_mean: 120, pct_diff: -58.3 },
+          },
+          pairs: [
+            { pair_index: 0, phase_order: "milp_first", valid: true, invalid_reasons: [], verdict: "MILP better balanced" },
+            { pair_index: 1, phase_order: "rr_first", valid: true, invalid_reasons: [], verdict: "MILP better balanced" },
+            { pair_index: 2, phase_order: "milp_first", valid: true, invalid_reasons: [], verdict: "MILP better balanced" },
+          ],
+          correlation_note: "note",
+          latency_note: "MILP optimizes load balance, not latency.",
+        }}
+        summaryError={null}
+        onRefresh={() => {}}
+        onDownload={() => {}}
+      />
+    );
+    expect(pairedContainer.querySelectorAll("table")).toHaveLength(1);
+    expect(screen.getByTestId("ops-session-results-table")).toBeInTheDocument();
+    expect(screen.queryByTestId("toggle-run-history")).not.toBeInTheDocument();
+    vi.mocked(api.fetchStatsSummary).mockResolvedValue([]);
   });
 });

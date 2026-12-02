@@ -822,16 +822,6 @@ export const ClientLoadPage: React.FC = () => {
   const syncedHeavyRatio = Number.isFinite(rawSyncedHeavy)
     ? Math.min(1, Math.max(0, rawSyncedHeavy))
     : null;
-  const isSyncedMixed =
-    syncedHeavyRatio !== null && syncedHeavyRatio > 0.001 && syncedHeavyRatio < 0.999;
-  const displayedTaskTypeValue =
-    syncedHeavyRatio === null
-      ? taskType
-      : syncedHeavyRatio >= 0.999
-        ? "heavy"
-        : syncedHeavyRatio <= 0.001
-          ? "light"
-          : "mixed";
   const elapsedSec = elapsedMs / 1000;
   const achievedRate = elapsedSec > 0 ? sent / elapsedSec : 0;
   const avgLatencyMs = ok > 0 ? latencySumMs / ok : 0;
@@ -1021,23 +1011,17 @@ export const ClientLoadPage: React.FC = () => {
                 htmlFor="client-task-type-select"
                 className="block text-xs font-medium uppercase tracking-wider text-[#57534E] mb-1.5"
               >
-                {syncWithAdmin && syncedHasParams ? "Task type (synced from admin)" : "Task type"}
+                Task type
               </label>
               <select
                 id="client-task-type-select"
-                value={displayedTaskTypeValue}
+                value={taskType}
                 disabled={syncWithAdmin || running}
                 onChange={(e) =>
                   setTaskType(e.target.value === "heavy" ? "heavy" : "light")
                 }
                 className="w-full rounded-xl border border-[#D6CFC2] bg-[#FAF7F2] px-3.5 py-2.5 text-sm text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#0F5C6E] disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                {isSyncedMixed && syncedHeavyRatio !== null ? (
-                  <option value="mixed">
-                    mixed ({Math.round(syncedHeavyRatio * 100)}% heavy /{" "}
-                    {100 - Math.round(syncedHeavyRatio * 100)}% light)
-                  </option>
-                ) : null}
                 <option value="light">light (CGPA calculation)</option>
                 <option value="heavy">heavy (SHA-256 hash)</option>
               </select>

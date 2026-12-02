@@ -904,3 +904,145 @@ async def test_paired_default_server_side_fixed_workload_exact_parity_and_reject
         logger_mod.sample_logger._path = orig_sample_csv
         logger_mod.sample_logger._samples_path = orig_sample_csv
         await worker_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_download_stats_scope_separates_single_and_paired_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /admin/stats/download supports scope='single' and scope='paired' filtering."""
+    import app.api.admin as admin_mod
+    import app.core.logger as logger_mod
+
+    log_path = tmp_path / "scoped_log.csv"
+    sum_path = tmp_path / "scoped_summary.csv"
+    samples_path = tmp_path / "scoped_samples.csv"
+    monkeypatch.setattr(logger_mod, "TEST_LOG_PATH", log_path)
+    monkeypatch.setattr(logger_mod, "TEST_SUMMARY_PATH", sum_path)
+    monkeypatch.setattr(logger_mod, "WORKER_SAMPLES_PATH", samples_path)
+    monkeypatch.setattr(admin_mod, "TEST_LOG_PATH", log_path)
+    monkeypatch.setattr(admin_mod, "TEST_SUMMARY_PATH", sum_path)
+    monkeypatch.setattr(admin_mod, "WORKER_SAMPLES_PATH", samples_path)
+
+    orig_log_csv = logger_mod.csv_logger._path
+    orig_sample_csv = logger_mod.sample_logger._path
+    logger_mod.csv_logger._path = log_path
+    logger_mod.csv_logger._log_path = log_path
+    logger_mod.sample_logger._path = samples_path
+    logger_mod.sample_logger._samples_path = samples_path
+
+    def _summary_row(
+        test_id: str,
+        mode: str,
+        pair_id: str = "",
+        pair_index: str = "",
+        phase_order: str = "",
+    ) -> dict[str, str]:
+        row = {col: "0" for col in TEST_SUMMARY_COLUMNS}
+        row["test_id"] = test_id
+        row["mode"] = mode
+        row["pair_id"] = pair_id
+        row["pair_index"] = pair_index
+        row["phase_order"] = phase_order
+        return row
+
+    secret_tok = "phase2-scope-download-secret"
+    worker_http = httpx.AsyncClient(transport=_make_worker_transport())
+    cfg = Settings(local_mode=True, seed_demo_workers=False, admin_token=secret_tok)
+    app = create_app(settings=cfg, worker_http_client=worker_http)
+    headers = {"Authorization": f"Bearer {secret_tok}"}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://scope-download-test"
+        ) as client:
+            # Verify missing summary file is initialized cleanly with header under scope filter
+            missing_resp = await client.get(
+                "/admin/stats/download?file=log&scope=paired",
+                headers=headers,
+            )
+            assert missing_resp.status_code == 200
+            assert 'filename="test_log.csv"' in missing_resp.headers.get("content-disposition", "")
+            assert sum_path.exists()
+            missing_reader = csv.DictReader(missing_resp.text.splitlines())
+            assert missing_reader.fieldnames == TEST_SUMMARY_COLUMNS
+            assert list(missing_reader) == []
+
+            # Populate mixed single (pair_id="") and paired (pair_id="pair-x") rows
+            seeded_rows = [
+                _summary_row("single-milp-1", "milp", pair_id=""),
+                _summary_row("single-rr-1", "round_robin", pair_id=""),
+                _summary_row(
+                    "pair-x-p0-milp",
+                    "milp",
+                    pair_id="pair-x",
+                    pair_index="0",
+                    phase_order="milp_first",
+                ),
+                _summary_row(
+                    "pair-x-p0-rr",
+                    "round_robin",
+                    pair_id="pair-x",
+                    pair_index="0",
+                    phase_order="milp_first",
+                ),
+            ]
+            with open(sum_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=TEST_SUMMARY_COLUMNS)
+                writer.writeheader()
+                writer.writerows(seeded_rows)
+
+            # 1. scope=single returns ONLY single rows with filename="test_summary.csv"
+            single_resp = await client.get(
+                "/admin/stats/download?file=summary&scope=single",
+                headers=headers,
+            )
+            assert single_resp.status_code == 200
+            assert "text/csv" in single_resp.headers.get("content-type", "")
+            assert 'filename="test_summary.csv"' in single_resp.headers.get(
+                "content-disposition", ""
+            )
+            single_reader = csv.DictReader(single_resp.text.splitlines())
+            assert single_reader.fieldnames == TEST_SUMMARY_COLUMNS
+            single_rows = list(single_reader)
+            assert [r["test_id"] for r in single_rows] == ["single-milp-1", "single-rr-1"]
+            assert all(r["pair_id"] == "" for r in single_rows)
+
+            # 2. scope=paired returns ONLY paired rows with filename="test_log.csv"
+            paired_resp = await client.get(
+                "/admin/stats/download?file=log&scope=paired",
+                headers=headers,
+            )
+            assert paired_resp.status_code == 200
+            assert "text/csv" in paired_resp.headers.get("content-type", "")
+            assert 'filename="test_log.csv"' in paired_resp.headers.get(
+                "content-disposition", ""
+            )
+            paired_reader = csv.DictReader(paired_resp.text.splitlines())
+            assert paired_reader.fieldnames == TEST_SUMMARY_COLUMNS
+            paired_rows = list(paired_reader)
+            assert [r["test_id"] for r in paired_rows] == ["pair-x-p0-milp", "pair-x-p0-rr"]
+            assert all(r["pair_id"] == "pair-x" for r in paired_rows)
+
+            # 3. No scope returns ALL rows unchanged
+            all_resp = await client.get(
+                "/admin/stats/download?file=summary",
+                headers=headers,
+            )
+            assert all_resp.status_code == 200
+            all_reader = csv.DictReader(all_resp.text.splitlines())
+            assert all_reader.fieldnames == TEST_SUMMARY_COLUMNS
+            all_rows = list(all_reader)
+            assert [r["test_id"] for r in all_rows] == [
+                "single-milp-1",
+                "single-rr-1",
+                "pair-x-p0-milp",
+                "pair-x-p0-rr",
+            ]
+    finally:
+        logger_mod.csv_logger._path = orig_log_csv
+        logger_mod.csv_logger._log_path = orig_log_csv
+        logger_mod.sample_logger._path = orig_sample_csv
+        logger_mod.sample_logger._samples_path = orig_sample_csv
+        await worker_http.aclose()

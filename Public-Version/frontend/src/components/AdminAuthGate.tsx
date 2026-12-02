@@ -1,6 +1,5 @@
 import React, { useState } from "react";
-import { Link } from "react-router-dom";
-import { ArrowLeft, KeyRound, Lock, RefreshCw, ShieldCheck } from "lucide-react";
+import { KeyRound, Lock, RefreshCw, ShieldCheck } from "lucide-react";
 import { useAdminAuth } from "../context/AdminAuthContext";
 
 interface AdminAuthGateProps {
@@ -118,17 +117,6 @@ export const AdminAuthGate: React.FC<AdminAuthGateProps> = ({ children }) => {
             )}
           </button>
         </form>
-
-        <div className="pt-4 border-t border-[#EFEAE0] flex items-center justify-between text-xs text-[#78716C]">
-          <span>Clients can only submit workloads on the public portal.</span>
-          <Link
-            to="/"
-            className="inline-flex items-center gap-1 font-medium text-[#0F5C6E] hover:text-[#0B4857] shrink-0"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Task Portal</span>
-          </Link>
-        </div>
       </div>
     </div>
   );

@@ -63,7 +63,7 @@ export const BenchmarkSection: React.FC = () => {
     setLoading(true);
     try {
       const data = await fetchBenchmarkRuns(token);
-      setRuns(data);
+      setRuns(data.slice(0, 1));
       setError(null);
     } catch (err) {
       if (!handleAuthError(err)) {
@@ -104,7 +104,7 @@ export const BenchmarkSection: React.FC = () => {
     setRunningNew(true);
     try {
       const latest = await runNewBenchmark(token, selectedSeed, 20);
-      setRuns((prev) => [latest, ...prev]);
+      setRuns([latest]);
       setError(null);
     } catch (err) {
       if (!handleAuthError(err)) {
@@ -115,13 +115,17 @@ export const BenchmarkSection: React.FC = () => {
     }
   };
 
-  const handleDownload = async (file: "summary" | "log" | "samples") => {
+  const handleDownload = async (file: "summary" | "log") => {
     if (!token) {
       logout();
       return;
     }
     try {
-      await downloadStatsFile(token, file);
+      if (file === "summary") {
+        await downloadStatsFile(token, "summary", false, "single");
+      } else {
+        await downloadStatsFile(token, "log", false, "paired");
+      }
     } catch (err) {
       if (!handleAuthError(err)) {
         setSummaryError(
@@ -130,6 +134,23 @@ export const BenchmarkSection: React.FC = () => {
       }
     }
   };
+
+  const latestSummaryRows = (() => {
+    if (summaryRows.length === 0) return [];
+    const reversed = [...summaryRows].reverse();
+    const latestMilp = reversed.find((r) => {
+      const m = r.mode?.toLowerCase();
+      return m === "milp" || m === "ortools_milp";
+    });
+    const latestRr = reversed.find((r) => {
+      const m = r.mode?.toLowerCase();
+      return m === "round_robin" || m === "rr";
+    });
+    if (latestMilp && latestRr) {
+      return [latestMilp, latestRr];
+    }
+    return [summaryRows[summaryRows.length - 1]];
+  })();
 
   const activeRun = runs[0];
   const schedOrder = ["ortools_milp", "round_robin"];
@@ -567,9 +588,9 @@ export const BenchmarkSection: React.FC = () => {
         </>
       ) : null}
 
-      {/* 2. Benchmark Results & Comparison (from test_summary.csv — Admin Only) */}
+      {/* 2. Benchmark Results & Comparison (latest run view — full history via CSV downloads) */}
       <SummaryComparisonPanel
-        summaryRows={summaryRows}
+        summaryRows={latestSummaryRows}
         summaryError={summaryError}
         onRefresh={() => void loadSummaries()}
         onDownload={(file) => void handleDownload(file)}

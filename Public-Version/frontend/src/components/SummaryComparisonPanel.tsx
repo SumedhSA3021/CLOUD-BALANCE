@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { ChevronDown, ChevronUp, Download } from "lucide-react";
+import React from "react";
+import { Download } from "lucide-react";
 import type {
   PairedBalanceFieldStat,
   PairedResultsResponse,
@@ -10,9 +10,11 @@ interface SummaryComparisonPanelProps {
   summaryRows: TestSummaryRow[];
   summaryError: string | null;
   onRefresh: () => void;
-  onDownload: (file: "summary" | "log" | "samples") => void;
+  onDownload: (file: "summary" | "log") => void;
   showDownloads?: boolean;
   pairedResults?: PairedResultsResponse | null;
+  singleTableOnly?: boolean;
+  opsMode?: "single" | "paired";
 }
 
 const BALANCE_FIELDS: ReadonlyArray<{
@@ -133,6 +135,34 @@ const renderWinnerPill = (winner: "MILP" | "RR" | "Tie"): React.ReactNode => {
   );
 };
 
+const renderInfoPill = (): React.ReactNode => (
+  <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-[#FAF7F2] text-[#78716C] border border-[#E5DFD3]">
+    Info
+  </span>
+);
+
+const fmtNum = (
+  raw: string | number | undefined,
+  digits: number,
+  suffix: string
+): string => {
+  if (raw === undefined || raw === "") return "—";
+  const num = Number(raw);
+  return Number.isFinite(num) ? `${num.toFixed(digits)}${suffix}` : "—";
+};
+
+const formatOkCount = (row: TestSummaryRow): string => {
+  if (row.ok_count !== undefined && row.ok_count !== "") {
+    return row.ok_count;
+  }
+  const reqNum = Number(row.requests);
+  const failNum = Number(row.failed);
+  if (Number.isFinite(reqNum) && Number.isFinite(failNum)) {
+    return String(Math.max(0, reqNum - failNum));
+  }
+  return "—";
+};
+
 export const SummaryComparisonPanel: React.FC<SummaryComparisonPanelProps> = ({
   summaryRows,
   summaryError,
@@ -140,9 +170,9 @@ export const SummaryComparisonPanel: React.FC<SummaryComparisonPanelProps> = ({
   onDownload,
   showDownloads = true,
   pairedResults = null,
+  singleTableOnly = false,
+  opsMode,
 }) => {
-  const [historyExpanded, setHistoryExpanded] = useState<boolean>(false);
-  const [showAllHistory, setShowAllHistory] = useState<boolean>(false);
   const latestMilpSummary = summaryRows
     .slice()
     .reverse()
@@ -173,7 +203,6 @@ export const SummaryComparisonPanel: React.FC<SummaryComparisonPanelProps> = ({
       pairedResults.status !== "no_paired_runs" &&
       pairedMatchesLatest
   );
-  const hasAnyPairColumn = summaryRows.some((r) => Boolean(r.pair_id));
 
   const pairedInfo = hasPairedEval ? pairedResults?.informational : undefined;
   const usePairedInfoMeans = Boolean(
@@ -340,6 +369,403 @@ export const SummaryComparisonPanel: React.FC<SummaryComparisonPanelProps> = ({
       : `Insufficient data (${pairedResults?.valid_pair_count ?? 0}/${pairedResults?.min_valid_pairs ?? 3} valid pairs)`
     : "Single-run preview (use MILP vs RR paired mode for verdict)";
 
+  const resolvedOpsMode: "single" | "paired" =
+    opsMode ?? (hasPairedEval ? "paired" : "single");
+
+  const subtitleText = singleTableOnly
+    ? resolvedOpsMode === "paired"
+      ? "Live paired results for the current session only (previous CSV history is excluded)."
+      : "Live results for tests run in this session only (previous CSV history is excluded)."
+    : "Live test results from test_summary.csv comparing OR-Tools MILP vs Round Robin (load balance separated from latency/reliability).";
+
+  const renderFailedDelta = (milpFail: number, rrFail: number): React.ReactNode => {
+    if (Math.abs(milpFail - rrFail) < 1e-6) {
+      return (
+        <span className="text-[#57534E] font-medium">
+          Equal ({formatCount(milpFail)})
+        </span>
+      );
+    }
+    if (milpFail < rrFail) {
+      return (
+        <span className="text-[#15803D] font-semibold">
+          -{formatCount(rrFail - milpFail)} fewer failures
+        </span>
+      );
+    }
+    return (
+      <span className="text-[#B91C1C] font-semibold">
+        +{formatCount(milpFail - rrFail)} more failures
+      </span>
+    );
+  };
+
+  const renderRejectionDelta = (milpRej: number, rrRej: number): React.ReactNode => {
+    if (Math.abs(milpRej - rrRej) < 1e-6) {
+      return (
+        <span className="text-[#57534E] font-medium">
+          Equal ({formatCount(milpRej)})
+        </span>
+      );
+    }
+    return renderPctDelta(milpRej, rrRej, {
+      lowerIsBetter: true,
+      betterLabel: "(Fewer Rejections)",
+    });
+  };
+
+  const renderLatestRunTable = (
+    row: TestSummaryRow,
+    testId?: string
+  ): React.ReactNode => {
+    const modeLower = String(row.mode ?? "").toLowerCase();
+    const isMilpRow = modeLower === "milp" || modeLower === "ortools_milp";
+    return (
+      <div className="overflow-x-auto border border-[#E5DFD3] rounded-xl">
+        <table
+          data-testid={testId}
+          className="w-full text-left text-xs font-mono border-collapse tabular-nums"
+        >
+          <thead>
+            <tr className="bg-[#F3EFE6] text-[#57534E] border-b border-[#E5DFD3]">
+              <th scope="col" className="py-2.5 px-3">Test ID</th>
+              <th scope="col" className="py-2.5 px-3">Mode</th>
+              <th scope="col" className="py-2.5 px-3">Duration</th>
+              <th scope="col" className="py-2.5 px-3">Reqs</th>
+              <th scope="col" className="py-2.5 px-3">OK</th>
+              <th scope="col" className="py-2.5 px-3">Failed</th>
+              <th scope="col" className="py-2.5 px-3">Clients</th>
+              <th scope="col" className="py-2.5 px-3">Avg Latency</th>
+              <th scope="col" className="py-2.5 px-3">P95 Latency</th>
+              <th scope="col" className="py-2.5 px-3">Max Queue</th>
+              <th scope="col" className="py-2.5 px-3">CPU StdDev</th>
+              <th scope="col" className="py-2.5 px-3">Busy StdDev</th>
+              <th scope="col" className="py-2.5 px-3">Throughput</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#EFEAE0]">
+            <tr
+              key={row.test_id || "latest"}
+              className="hover:bg-[#FAF7F2] transition-colors"
+            >
+              <td className="py-2.5 px-3 text-[#0F5C6E] font-medium">
+                {row.test_id || "—"}
+              </td>
+              <td className="py-2.5 px-3">
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                    isMilpRow
+                      ? "bg-[#E8F3F5] text-[#0F5C6E] border border-[#B8DCE3]"
+                      : "bg-[#FEF3C7] text-[#B45309] border border-[#FDE68A]"
+                  }`}
+                >
+                  {row.mode}
+                </span>
+              </td>
+              <td className="py-2.5 px-3 text-[#57534E]">
+                {row.duration_s ? `${row.duration_s}s` : "—"}
+              </td>
+              <td className="py-2.5 px-3 text-[#1C1917] font-semibold">
+                {row.requests || "0"}
+              </td>
+              <td className="py-2.5 px-3 text-[#15803D] font-semibold">
+                {formatOkCount(row)}
+              </td>
+              <td
+                className={`py-2.5 px-3 ${
+                  Number(row.failed) > 0
+                    ? "text-[#B91C1C] font-semibold"
+                    : "text-[#15803D]"
+                }`}
+              >
+                {row.failed || "0"}
+              </td>
+              <td className="py-2.5 px-3 text-[#57534E]">
+                {row.clients_seen && row.clients_seen !== ""
+                  ? row.clients_seen
+                  : "—"}
+              </td>
+              <td className="py-2.5 px-3 text-[#1C1917]">
+                {fmtNum(row.avg_ms, 1, " ms")}
+              </td>
+              <td className="py-2.5 px-3 text-[#1C1917]">
+                {fmtNum(row.p95_ms, 1, " ms")}
+              </td>
+              <td className="py-2.5 px-3 text-[#1C1917]">
+                {fmtNum(row.max_queue_ms, 1, " ms")}
+              </td>
+              <td className="py-2.5 px-3 text-[#1C1917]">
+                {fmtNum(row.cpu_stddev_mean, 2, "%")}
+              </td>
+              <td className="py-2.5 px-3 text-[#1C1917]">
+                {fmtNum(row.busy_time_stddev, 1, " ms")}
+              </td>
+              <td className="py-2.5 px-3 text-[#57534E]">
+                {fmtNum(row.throughput_rps, 2, " rps")}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    );
+  };
+
+  const renderSingleSessionBody = (): React.ReactNode => {
+    if (resolvedOpsMode === "single") {
+      if (!latestSummaryRow) {
+        return (
+          <div className="p-8 text-center text-xs text-[#78716C] rounded-xl bg-[#FAF7F2] border border-dashed border-[#D6CFC2]">
+            No test run in this session yet. Start a test above to view its live
+            metrics here.
+          </div>
+        );
+      }
+
+      return renderLatestRunTable(latestSummaryRow, "ops-session-results-table");
+    }
+
+    if (!hasPairedEval || !pairedResults) {
+      return (
+        <div className="p-8 text-center text-xs text-[#78716C] rounded-xl bg-[#FAF7F2] border border-dashed border-[#D6CFC2]">
+          No paired test run in this session yet. Start MILP vs RR above to view
+          live paired results here.
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-xs font-semibold uppercase tracking-wider text-[#1C1917]">
+            Balance (verdict)
+          </h4>
+          <span
+            data-testid="balance-verdict-badge"
+            className="px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-[#F3EFE6] text-[#1C1917] border border-[#D6CFC2]"
+          >
+            {verdictText}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+          <span className="text-[#78716C]">
+            Pair ID:{" "}
+            <strong className="text-[#1C1917]">{pairedResults.pair_id}</strong>
+          </span>
+          {pairedResults.pairs.map((p) => (
+            <span
+              key={p.pair_index}
+              title={
+                p.valid
+                  ? `Pair ${p.pair_index + 1} (${p.phase_order}) — ${p.verdict ?? "evaluated"}`
+                  : `Invalid: ${p.invalid_reasons.join("; ")}`
+              }
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border ${
+                p.valid
+                  ? "bg-[#DCFCE7]/70 border-[#BBF7D0] text-[#15803D]"
+                  : "bg-[#FEE2E2] border-[#FECACA] text-[#B91C1C]"
+              }`}
+            >
+              <span>Pair {p.pair_index + 1}</span>
+              <span className="font-bold">{p.valid ? "VALID" : "INVALID"}</span>
+              {!p.valid && p.invalid_reasons.length > 0 ? (
+                <span className="text-[10px] font-normal">
+                  ({p.invalid_reasons[0]})
+                </span>
+              ) : null}
+            </span>
+          ))}
+        </div>
+
+        {pairedResults.valid_pair_count === 0 ? (
+          <div className="p-4 bg-[#FAF8F4] border border-[#E5DFD3] rounded-xl text-xs text-[#57534E]">
+            No valid paired runs yet — all pairs in this session were invalid or
+            incomplete.
+          </div>
+        ) : (
+          <div className="overflow-x-auto border border-[#E5DFD3] rounded-xl">
+            <table
+              data-testid="ops-session-results-table"
+              className="w-full text-left text-xs font-mono border-collapse tabular-nums"
+            >
+              <thead>
+                <tr className="border-b border-[#E5DFD3] text-[#57534E] bg-[#F3EFE6]">
+                  <th scope="col" className="py-2.5 px-3">Metric</th>
+                  <th
+                    scope="col"
+                    className="py-2.5 px-3 text-[#0F5C6E] font-semibold"
+                  >
+                    OR-Tools MILP
+                  </th>
+                  <th
+                    scope="col"
+                    className="py-2.5 px-3 text-[#B45309] font-semibold"
+                  >
+                    Round Robin
+                  </th>
+                  <th scope="col" className="py-2.5 px-3">Better</th>
+                  <th scope="col" className="py-2.5 px-3">Difference %</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#EFEAE0]">
+                {BALANCE_FIELDS.map((f) =>
+                  renderBalanceRow(f.key, f.label, f.unit, f.digits)
+                )}
+
+                {infoSource && (
+                  <>
+                    <tr className="bg-[#FAF7F2]">
+                      <td
+                        colSpan={5}
+                        className="py-2 px-3 text-[11px] font-semibold uppercase tracking-wider text-[#57534E]"
+                      >
+                        Speed and reliability (informational, not part of balance
+                        verdict)
+                        {infoSource.isPairedMeans
+                          ? ` · Mean across ${pairedResults.valid_pair_count} valid pair(s)`
+                          : ""}
+                      </td>
+                    </tr>
+
+                    <tr>
+                      <td className="py-2.5 px-3 font-medium text-[#44403C]">
+                        Avg Latency (avg_ms, ok only)
+                      </td>
+                      <td className="py-2.5 px-3 text-[#1C1917] font-semibold">
+                        {infoSource.avgMilp.toFixed(2)} ms
+                      </td>
+                      <td className="py-2.5 px-3 text-[#57534E]">
+                        {infoSource.avgRr.toFixed(2)} ms
+                      </td>
+                      <td className="py-2.5 px-3">{renderInfoPill()}</td>
+                      <td className="py-2.5 px-3">
+                        {renderPctDelta(infoSource.avgMilp, infoSource.avgRr, {
+                          lowerIsBetter: true,
+                          betterLabel: "(Faster)",
+                        })}
+                      </td>
+                    </tr>
+
+                    <tr>
+                      <td className="py-2.5 px-3 font-medium text-[#44403C]">
+                        P95 Latency (p95_ms, ok only)
+                      </td>
+                      <td className="py-2.5 px-3 text-[#1C1917] font-semibold">
+                        {infoSource.p95Milp.toFixed(2)} ms
+                      </td>
+                      <td className="py-2.5 px-3 text-[#57534E]">
+                        {infoSource.p95Rr.toFixed(2)} ms
+                      </td>
+                      <td className="py-2.5 px-3">{renderInfoPill()}</td>
+                      <td className="py-2.5 px-3">
+                        {renderPctDelta(infoSource.p95Milp, infoSource.p95Rr, {
+                          lowerIsBetter: true,
+                          betterLabel: "(Lower Tail Latency)",
+                        })}
+                      </td>
+                    </tr>
+
+                    <tr>
+                      <td className="py-2.5 px-3 font-medium text-[#44403C]">
+                        Failed Requests (failed)
+                      </td>
+                      <td className="py-2.5 px-3 text-[#1C1917] font-semibold">
+                        {formatCount(infoSource.failedMilp)}
+                      </td>
+                      <td className="py-2.5 px-3 text-[#57534E]">
+                        {formatCount(infoSource.failedRr)}
+                      </td>
+                      <td className="py-2.5 px-3">{renderInfoPill()}</td>
+                      <td className="py-2.5 px-3">
+                        {renderFailedDelta(
+                          infoSource.failedMilp,
+                          infoSource.failedRr
+                        )}
+                      </td>
+                    </tr>
+
+                    {infoSource.showRej && (
+                      <tr>
+                        <td className="py-2.5 px-3 font-medium text-[#44403C]">
+                          503 Rejections (rejected_503_count)
+                        </td>
+                        <td className="py-2.5 px-3 text-[#1C1917] font-semibold">
+                          {formatCount(infoSource.rejMilp)} (
+                          {infoSource.rejRateMilp.toFixed(1)}%)
+                        </td>
+                        <td className="py-2.5 px-3 text-[#57534E]">
+                          {formatCount(infoSource.rejRr)} (
+                          {infoSource.rejRateRr.toFixed(1)}%)
+                        </td>
+                        <td className="py-2.5 px-3">{renderInfoPill()}</td>
+                        <td className="py-2.5 px-3">
+                          {renderRejectionDelta(
+                            infoSource.rejMilp,
+                            infoSource.rejRr
+                          )}
+                        </td>
+                      </tr>
+                    )}
+
+                    {infoSource.showGoodput && (
+                      <tr>
+                        <td className="py-2.5 px-3 font-medium text-[#44403C]">
+                          Goodput (goodput_rps, ok/s)
+                        </td>
+                        <td className="py-2.5 px-3 text-[#1C1917] font-semibold">
+                          {infoSource.goodputMilp.toFixed(2)} req/s
+                        </td>
+                        <td className="py-2.5 px-3 text-[#57534E]">
+                          {infoSource.goodputRr.toFixed(2)} req/s
+                        </td>
+                        <td className="py-2.5 px-3">{renderInfoPill()}</td>
+                        <td className="py-2.5 px-3">
+                          {renderPctDelta(
+                            infoSource.goodputMilp,
+                            infoSource.goodputRr,
+                            {
+                              lowerIsBetter: false,
+                              betterLabel: "(Higher Goodput)",
+                            }
+                          )}
+                        </td>
+                      </tr>
+                    )}
+
+                    <tr>
+                      <td className="py-2.5 px-3 font-medium text-[#44403C]">
+                        Throughput (throughput_rps)
+                      </td>
+                      <td className="py-2.5 px-3 text-[#1C1917] font-semibold">
+                        {infoSource.tpMilp.toFixed(2)} req/s
+                      </td>
+                      <td className="py-2.5 px-3 text-[#57534E]">
+                        {infoSource.tpRr.toFixed(2)} req/s
+                      </td>
+                      <td className="py-2.5 px-3">{renderInfoPill()}</td>
+                      <td className="py-2.5 px-3">
+                        {renderPctDelta(infoSource.tpMilp, infoSource.tpRr, {
+                          lowerIsBetter: null,
+                        })}
+                      </td>
+                    </tr>
+                  </>
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <div className="space-y-1 text-[11px] text-[#78716C]">
+          <p>
+            Note: {pairedResults.correlation_note ?? DEFAULT_CORRELATION_NOTE}
+          </p>
+          <p>Note: {pairedResults.latency_note ?? DEFAULT_LATENCY_NOTE}</p>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <section
       aria-label="Test Results Comparison"
@@ -350,10 +776,7 @@ export const SummaryComparisonPanel: React.FC<SummaryComparisonPanelProps> = ({
           <h3 className="text-sm font-semibold text-[#1C1917]">
             Benchmark Results &amp; Comparison
           </h3>
-          <p className="text-xs text-[#78716C] mt-0.5">
-            Live test results from test_summary.csv comparing OR-Tools MILP vs
-            Round Robin (load balance separated from latency/reliability).
-          </p>
+          <p className="text-xs text-[#78716C] mt-0.5">{subtitleText}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -368,6 +791,7 @@ export const SummaryComparisonPanel: React.FC<SummaryComparisonPanelProps> = ({
             <>
               <button
                 type="button"
+                title="Download all MILP and RR single-run history"
                 onClick={() => onDownload("summary")}
                 className="min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono bg-[#FAF7F2] hover:bg-[#E8F3F5] text-[#0F5C6E] border border-[#D6CFC2] hover:border-[#B8DCE3] flex items-center gap-1.5 transition-colors"
               >
@@ -376,19 +800,12 @@ export const SummaryComparisonPanel: React.FC<SummaryComparisonPanelProps> = ({
               </button>
               <button
                 type="button"
+                title="Download all MILP vs RR paired-run history"
                 onClick={() => onDownload("log")}
                 className="min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono bg-[#FAF7F2] hover:bg-[#E8F3F5] text-[#0F5C6E] border border-[#D6CFC2] hover:border-[#B8DCE3] flex items-center gap-1.5 transition-colors"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>test_log.csv</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onDownload("samples")}
-                className="min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono bg-[#FAF7F2] hover:bg-[#E8F3F5] text-[#0F5C6E] border border-[#D6CFC2] hover:border-[#B8DCE3] flex items-center gap-1.5 transition-colors"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>worker_samples.csv</span>
               </button>
             </>
           )}
@@ -402,6 +819,8 @@ export const SummaryComparisonPanel: React.FC<SummaryComparisonPanelProps> = ({
         >
           Could not load test summaries: {summaryError}
         </div>
+      ) : singleTableOnly ? (
+        renderSingleSessionBody()
       ) : summaryRows.length === 0 && !hasPairedEval ? (
         <div className="p-8 text-center text-xs text-[#78716C] rounded-xl bg-[#FAF7F2] border border-dashed border-[#D6CFC2]">
           No completed tests yet
@@ -708,157 +1127,14 @@ export const SummaryComparisonPanel: React.FC<SummaryComparisonPanelProps> = ({
             </div>
           ) : null}
 
-          {summaryRows.length > 0 && (
-            <div className="pt-2 border-t border-[#EFEAE0] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <button
-                  type="button"
-                  data-testid="toggle-run-history"
-                  aria-expanded={historyExpanded}
-                  aria-controls="run-history-panel"
-                  onClick={() => setHistoryExpanded((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-mono text-[#44403C] bg-[#FAF7F2] hover:bg-[#F3EFE6] border border-[#D6CFC2] transition-colors"
-                >
-                  {historyExpanded ? (
-                    <ChevronUp className="w-3.5 h-3.5 text-[#0F5C6E]" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5 text-[#0F5C6E]" />
-                  )}
-                  <span>
-                    {historyExpanded
-                      ? `Hide Run History (${summaryRows.length} ${summaryRows.length === 1 ? "run" : "runs"})`
-                      : `Show Run History (${summaryRows.length} ${summaryRows.length === 1 ? "run" : "runs"})`}
-                  </span>
-                </button>
-                <span className="text-[11px] font-mono text-[#78716C]">
-                  Full raw CSV data available via download buttons above.
-                </span>
-              </div>
-
-              {historyExpanded && (() => {
-                const orderedRows = summaryRows.slice().reverse();
-                const visibleRows = showAllHistory
-                  ? orderedRows
-                  : orderedRows.slice(0, 10);
-                const fmtNum = (raw: string | number | undefined, digits: number, suffix: string) => {
-                  if (raw === undefined || raw === "") return "—";
-                  const num = Number(raw);
-                  return Number.isFinite(num) ? `${num.toFixed(digits)}${suffix}` : "—";
-                };
-                return (
-                  <div id="run-history-panel" className="space-y-2">
-                    <div
-                      role="region"
-                      aria-label="Run history table"
-                      tabIndex={0}
-                      className="overflow-x-auto max-h-72 overflow-y-auto border border-[#E5DFD3] rounded-xl"
-                    >
-                      <table className="w-full text-left text-xs font-mono border-collapse tabular-nums">
-                        <thead className="sticky top-0 z-10">
-                          <tr className="bg-[#F3EFE6] text-[#57534E] border-b border-[#E5DFD3]">
-                            <th scope="col" className="py-2 px-3">Test ID</th>
-                            {hasAnyPairColumn ? <th scope="col" className="py-2 px-3">Pair</th> : null}
-                            <th scope="col" className="py-2 px-3">Mode</th>
-                            <th scope="col" className="py-2 px-3">Duration</th>
-                            <th scope="col" className="py-2 px-3">Reqs</th>
-                            <th scope="col" className="py-2 px-3">Failed</th>
-                            <th scope="col" className="py-2 px-3">Clients Seen</th>
-                            <th scope="col" className="py-2 px-3">Avg Latency</th>
-                            <th scope="col" className="py-2 px-3">P95 Latency</th>
-                            <th scope="col" className="py-2 px-3">Busy StdDev</th>
-                            <th scope="col" className="py-2 px-3">Throughput</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#EFEAE0]">
-                          {visibleRows.map((r, i) => {
-                            const modeLower = String(r.mode ?? "").toLowerCase();
-                            const isMilpRow = modeLower === "milp" || modeLower === "ortools_milp";
-                            const pIdx =
-                              r.pair_index !== undefined && r.pair_index !== "" && Number.isFinite(Number(r.pair_index))
-                                ? Number(r.pair_index) + 1
-                                : null;
-                            return (
-                              <tr
-                                key={r.test_id || i}
-                                className="hover:bg-[#FAF7F2] transition-colors"
-                              >
-                                <td className="py-2 px-3 text-[#0F5C6E] font-medium">
-                                  {r.test_id || "—"}
-                                </td>
-                                {hasAnyPairColumn ? (
-                                  <td className="py-2 px-3 text-[#57534E]">
-                                    {r.pair_id
-                                      ? pIdx !== null
-                                        ? `${r.pair_id} #${pIdx}`
-                                        : r.pair_id
-                                      : "—"}
-                                  </td>
-                                ) : null}
-                                <td className="py-2 px-3">
-                                  <span
-                                    className={`px-2 py-0.5 rounded text-[10px] font-medium ${
-                                      isMilpRow
-                                        ? "bg-[#E8F3F5] text-[#0F5C6E] border border-[#B8DCE3]"
-                                        : "bg-[#FEF3C7] text-[#B45309] border border-[#FDE68A]"
-                                    }`}
-                                  >
-                                    {r.mode}
-                                  </span>
-                                </td>
-                                <td className="py-2 px-3 text-[#57534E]">
-                                  {r.duration_s ? `${r.duration_s}s` : "—"}
-                                </td>
-                                <td className="py-2 px-3 text-[#1C1917] font-semibold">
-                                  {r.requests || "0"}
-                                </td>
-                                <td
-                                  className={`py-2 px-3 ${
-                                    Number(r.failed) > 0
-                                      ? "text-[#B91C1C] font-semibold"
-                                      : "text-[#15803D]"
-                                  }`}
-                                >
-                                  {r.failed || "0"}
-                                </td>
-                                <td className="py-2 px-3 text-[#57534E]">
-                                  {r.clients_seen && r.clients_seen !== ""
-                                    ? r.clients_seen
-                                    : "—"}
-                                </td>
-                                <td className="py-2 px-3 text-[#1C1917]">
-                                  {fmtNum(r.avg_ms, 1, " ms")}
-                                </td>
-                                <td className="py-2 px-3 text-[#1C1917]">
-                                  {fmtNum(r.p95_ms, 1, " ms")}
-                                </td>
-                                <td className="py-2 px-3 text-[#1C1917]">
-                                  {fmtNum(r.busy_time_stddev, 1, " ms")}
-                                </td>
-                                <td className="py-2 px-3 text-[#57534E]">
-                                  {fmtNum(r.throughput_rps, 1, " rps")}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                    {orderedRows.length > 10 ? (
-                      <button
-                        type="button"
-                        onClick={() => setShowAllHistory((prev) => !prev)}
-                        className="text-xs font-mono text-[#0F5C6E] hover:underline"
-                      >
-                        {showAllHistory
-                          ? "Show latest 10 runs"
-                          : `Show all ${orderedRows.length} runs`}
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              })()}
+          {!hasPairedEval && !(latestMilpSummary && latestRrSummary) && latestSummaryRow ? (
+            <div className="space-y-2">
+              <p className="text-xs text-[#78716C]">
+                Showing latest completed run — run both MILP and Round Robin to compare side-by-side.
+              </p>
+              {renderLatestRunTable(latestSummaryRow)}
             </div>
-          )}
+          ) : null}
         </div>
       )}
     </section>

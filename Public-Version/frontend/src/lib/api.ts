@@ -379,9 +379,14 @@ export async function fetchStatsSummary(
 export async function downloadStatsFile(
   token: string,
   file: "summary" | "log" | "samples" = "summary",
-  excludeNone = false
+  excludeNone = false,
+  scope?: "single" | "paired"
 ): Promise<void> {
-  const extra = file === "log" && excludeNone ? "&exclude_none=true" : "";
+  const extra = scope
+    ? `&scope=${scope}`
+    : file === "log" && excludeNone
+      ? "&exclude_none=true"
+      : "";
   const res = await fetch(`${API_BASE}/admin/stats/download?file=${file}${extra}`, {
     headers: {
       Authorization: `Bearer ${token}`,
@@ -395,11 +400,15 @@ export async function downloadStatsFile(
   const a = document.createElement("a");
   a.href = url;
   a.download =
-    file === "log"
+    scope === "paired"
       ? "test_log.csv"
-      : file === "samples"
-        ? "worker_samples.csv"
-        : "test_summary.csv";
+      : scope === "single"
+        ? "test_summary.csv"
+        : file === "log"
+          ? "test_log.csv"
+          : file === "samples"
+            ? "worker_samples.csv"
+            : "test_summary.csv";
   document.body.appendChild(a);
   a.click();
   a.remove();

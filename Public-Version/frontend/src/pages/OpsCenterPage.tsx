@@ -106,6 +106,9 @@ export const OpsCenterPage: React.FC = () => {
     null
   );
   const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [sessionSingleTestId, setSessionSingleTestId] = useState<string | null>(null);
+  const [sessionPairId, setSessionPairId] = useState<string | null>(null);
+  const sessionPairIdRef = useRef<string | null>(null);
 
   // WebSocket Live Snapshot for header + worker telemetry
   const { snapshot, connectionState, isStale, error: wsError } = useWebSocket(
@@ -195,15 +198,22 @@ export const OpsCenterPage: React.FC = () => {
 
   const loadSummaries = useCallback(async () => {
     if (!token) return;
+    const activePairId = sessionPairIdRef.current;
     try {
       const rows = await fetchStatsSummary(token);
       setSummaryRows(rows);
       setSummaryError(null);
-      try {
-        const paired = await fetchPairedResults(token);
-        setPairedResults(paired.pair_id ? paired : null);
-      } catch {
-        // paired results endpoint is additive; keep existing summaries intact if unavailable
+      if (activePairId) {
+        try {
+          const paired = await fetchPairedResults(token, activePairId);
+          if (sessionPairIdRef.current === activePairId) {
+            setPairedResults(paired.pair_id ? paired : null);
+          }
+        } catch {
+          // paired results endpoint is additive; keep existing summaries intact if unavailable
+        }
+      } else {
+        setPairedResults(null);
       }
     } catch (err) {
       if (!handleAuthError(err)) {
@@ -218,10 +228,20 @@ export const OpsCenterPage: React.FC = () => {
     void loadSummaries();
   }, [loadSummaries]);
 
-  // Reset graph when a new test starts; refresh summaries when returning to idle
+  // Reset graph when a new test starts; track session tests and refresh summaries when returning to idle/cooldown
   const prevTestId = useRef<string | null>(null);
   const prevStateRef = useRef<string>("idle");
   useEffect(() => {
+    if (testStatus.state !== "idle") {
+      if (testStatus.test_mode === "paired") {
+        if (testStatus.pair_id && sessionPairIdRef.current !== testStatus.pair_id) {
+          sessionPairIdRef.current = testStatus.pair_id;
+          setSessionPairId(testStatus.pair_id);
+        }
+      } else if (testStatus.test_id && testStatus.test_id !== "none") {
+        setSessionSingleTestId(testStatus.test_id);
+      }
+    }
     if (
       testStatus.test_id &&
       testStatus.test_id !== "none" &&
@@ -241,7 +261,15 @@ export const OpsCenterPage: React.FC = () => {
       void loadSummaries();
     }
     prevStateRef.current = testStatus.state;
-  }, [testStatus.test_id, testStatus.state, token, handleAuthError, loadSummaries]);
+  }, [
+    testStatus.test_id,
+    testStatus.state,
+    testStatus.test_mode,
+    testStatus.pair_id,
+    token,
+    handleAuthError,
+    loadSummaries,
+  ]);
 
   const handleStartTest = async () => {
     if (!token) {
@@ -323,6 +351,11 @@ export const OpsCenterPage: React.FC = () => {
         pollSeqRef.current += 1;
         setTestStatus(res);
         setLiveStats(null);
+        if (res.pair_id) {
+          sessionPairIdRef.current = res.pair_id;
+          setSessionPairId(res.pair_id);
+          setPairedResults(null);
+        }
         setActionMessage(
           `Paired run armed (${pairedLoadSource === "external" ? `${readyClients.count} external client(s)` : "built-in simulator"})! Pair ID: ${res.pair_id || "paired"} (${Math.trunc(rep)} repeats)`
         );
@@ -339,6 +372,7 @@ export const OpsCenterPage: React.FC = () => {
         pollSeqRef.current += 1;
         setTestStatus(res);
         setLiveStats(null);
+        setSessionSingleTestId(res.test_id || null);
         setActionMessage(`Test armed! Test ID: ${res.test_id || "armed"}`);
       }
     } catch (err) {
@@ -376,13 +410,17 @@ export const OpsCenterPage: React.FC = () => {
     }
   };
 
-  const handleDownload = async (file: "summary" | "log" | "samples") => {
+  const handleDownload = async (file: "summary" | "log") => {
     if (!token) {
       logout();
       return;
     }
     try {
-      await downloadStatsFile(token, file);
+      if (file === "summary") {
+        await downloadStatsFile(token, "summary", false, "single");
+      } else {
+        await downloadStatsFile(token, "log", false, "paired");
+      }
     } catch (err) {
       if (!handleAuthError(err)) {
         setActionMessage(
@@ -405,6 +443,9 @@ export const OpsCenterPage: React.FC = () => {
     try {
       await resetStats(token);
       pollSeqRef.current += 1;
+      sessionPairIdRef.current = null;
+      setSessionSingleTestId(null);
+      setSessionPairId(null);
       setLiveStats(null);
       setSummaryRows([]);
       setPairedResults(null);
@@ -518,6 +559,21 @@ export const OpsCenterPage: React.FC = () => {
       },
     ],
   };
+
+  const displayedSummaryRows =
+    testMode === "paired"
+      ? sessionPairId
+        ? summaryRows.filter((r) => r.pair_id === sessionPairId)
+        : []
+      : sessionSingleTestId
+        ? summaryRows.filter((r) => r.test_id === sessionSingleTestId)
+        : [];
+  const displayedPairedResults =
+    testMode === "paired" &&
+    sessionPairId &&
+    pairedResults?.pair_id === sessionPairId
+      ? pairedResults
+      : null;
 
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-[#1C1917] flex flex-col font-sans">
@@ -1077,6 +1133,7 @@ export const OpsCenterPage: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                title="Download all MILP and RR single-run history"
                 onClick={() => handleDownload("summary")}
                 className="min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono bg-[#FAF7F2] hover:bg-[#E8F3F5] text-[#0F5C6E] border border-[#D6CFC2] hover:border-[#B8DCE3] flex items-center gap-1.5 transition-colors"
               >
@@ -1085,19 +1142,12 @@ export const OpsCenterPage: React.FC = () => {
               </button>
               <button
                 type="button"
+                title="Download all MILP vs RR paired-run history"
                 onClick={() => handleDownload("log")}
                 className="min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono bg-[#FAF7F2] hover:bg-[#E8F3F5] text-[#0F5C6E] border border-[#D6CFC2] hover:border-[#B8DCE3] flex items-center gap-1.5 transition-colors"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>test_log.csv</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDownload("samples")}
-                className="min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono bg-[#FAF7F2] hover:bg-[#E8F3F5] text-[#0F5C6E] border border-[#D6CFC2] hover:border-[#B8DCE3] flex items-center gap-1.5 transition-colors"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>worker_samples.csv</span>
               </button>
               <button
                 type="button"
@@ -1365,12 +1415,14 @@ export const OpsCenterPage: React.FC = () => {
         </section>
 
         <SummaryComparisonPanel
-          summaryRows={summaryRows}
+          summaryRows={displayedSummaryRows}
           summaryError={summaryError}
           onRefresh={() => void loadSummaries()}
           onDownload={(file) => void handleDownload(file)}
           showDownloads={false}
-          pairedResults={pairedResults}
+          pairedResults={displayedPairedResults}
+          singleTableOnly={true}
+          opsMode={testMode}
         />
       </main>
     </div>

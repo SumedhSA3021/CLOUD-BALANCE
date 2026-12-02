@@ -1291,6 +1291,35 @@ async def get_stats_summary(
     return await asyncio.to_thread(_read_csv_rows_sync, TEST_SUMMARY_PATH)
 
 
+def _build_scoped_summary_csv_sync(scope_norm: str) -> str:
+    """Return CSV text from TEST_SUMMARY_PATH filtered to 'single' or 'paired' rows."""
+    buf = io.StringIO()
+    with csv_logger._lock:
+        if not TEST_SUMMARY_PATH.exists():
+            TEST_SUMMARY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with open(TEST_SUMMARY_PATH, "w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow(TEST_SUMMARY_COLUMNS)
+        with open(TEST_SUMMARY_PATH, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            dict_writer = csv.DictWriter(
+                buf, fieldnames=TEST_SUMMARY_COLUMNS, extrasaction="ignore"
+            )
+            dict_writer.writeheader()
+            for row in reader:
+                raw_pair_id = row.get("pair_id")
+                has_pair = bool(str("" if raw_pair_id is None else raw_pair_id).strip())
+                if (scope_norm == "single" and not has_pair) or (
+                    scope_norm == "paired" and has_pair
+                ):
+                    dict_writer.writerow(
+                        {
+                            col: "" if row.get(col) is None else row.get(col, "")
+                            for col in TEST_SUMMARY_COLUMNS
+                        }
+                    )
+    return buf.getvalue()
+
+
 @admin_router.get("/stats/download")
 async def download_stats_summary(
     file: str = Query(default="summary", description="'summary', 'log', or 'samples'"),
@@ -1298,11 +1327,24 @@ async def download_stats_summary(
         default=False,
         description="When file='log', exclude unattributed rows with test_id=='none'",
     ),
+    scope: str | None = Query(
+        default=None,
+        description="Optional summary filter: 'single' (MILP and RR) or 'paired' (MILP vs RR)",
+    ),
     _auth: None = Depends(verify_admin_token),
 ) -> Response:
     """Download data/test_summary.csv, data/test_log.csv, or data/worker_samples.csv."""
     await asyncio.to_thread(csv_logger.flush)
     await asyncio.to_thread(sample_logger.flush)
+    scope_norm = scope.strip().lower() if scope is not None else ""
+    if scope_norm in ("single", "paired"):
+        out_filename = "test_summary.csv" if scope_norm == "single" else "test_log.csv"
+        content = await asyncio.to_thread(_build_scoped_summary_csv_sync, scope_norm)
+        return Response(
+            content=content,
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{out_filename}"'},
+        )
     file_norm = file.lower()
     is_log = file_norm in ("log", "test_log")
     is_samples = file_norm in ("samples", "worker_samples")
