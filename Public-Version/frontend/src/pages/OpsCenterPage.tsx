@@ -115,7 +115,6 @@ export const OpsCenterPage: React.FC = () => {
     token,
     logout
   );
-  const mountedRef = useRef<boolean>(true);
   const pollSeqRef = useRef<number>(0);
 
   const handleAuthError = useCallback(
@@ -129,45 +128,51 @@ export const OpsCenterPage: React.FC = () => {
     [logout]
   );
 
-  // Polling loop (every 1.0 second)
-  const pollAll = useCallback(async () => {
-    const seq = ++pollSeqRef.current;
-    try {
-      const statusData = await fetchTestStatus();
-      if (!mountedRef.current || seq !== pollSeqRef.current) return;
-      setTestStatus(statusData);
-    } catch {
-      // ignore transient poll errors
-    }
-
-    if (token) {
-      try {
-        const statsData = await fetchLiveDispatchStats(token);
-        if (!mountedRef.current || seq !== pollSeqRef.current) return;
-        setLiveStats(statsData);
-      } catch (err) {
-        if (mountedRef.current) handleAuthError(err);
-      }
-      try {
-        const clientsData = await fetchRegisteredClients(token);
-        if (!mountedRef.current || seq !== pollSeqRef.current) return;
-        setReadyClients(clientsData);
-      } catch (err) {
-        if (mountedRef.current) handleAuthError(err);
-      }
-    }
-  }, [token, handleAuthError]);
-
+  // Each endpoint has its own in-flight guard. Slow stats must not block status.
   useEffect(() => {
-    mountedRef.current = true;
-    void pollAll();
-    const interval = setInterval(() => void pollAll(), 1000);
-    return () => {
-      mountedRef.current = false;
-      pollSeqRef.current += 1;
-      clearInterval(interval);
-    };
-  }, [pollAll]);
+    function subscribe<T>(
+      read: (signal: AbortSignal) => Promise<T>,
+      apply: (value: T) => void,
+      authenticated = false
+    ) {
+      let pending: AbortController | undefined;
+      const poll = async () => {
+        if (pending) return;
+        const seq = pollSeqRef.current;
+        const controller = new AbortController();
+        pending = controller;
+        const current = () =>
+          !controller.signal.aborted && seq === pollSeqRef.current;
+        const timeout = setTimeout(() => controller.abort(), 10000);
+        try {
+          const value = await read(controller.signal);
+          if (current()) apply(value);
+        } catch (err) {
+          if (authenticated && current()) handleAuthError(err);
+        } finally {
+          clearTimeout(timeout);
+          pending = undefined;
+        }
+      };
+      void poll();
+      const interval = setInterval(() => void poll(), 1000);
+      return () => {
+        clearInterval(interval);
+        pending?.abort();
+      };
+    }
+
+    const stop = [
+      subscribe((signal) => fetchTestStatus(undefined, undefined, signal), setTestStatus),
+    ];
+    if (token) {
+      stop.push(
+        subscribe((signal) => fetchLiveDispatchStats(token, signal), setLiveStats, true),
+        subscribe((signal) => fetchRegisteredClients(token, signal), setReadyClients, true)
+      );
+    }
+    return () => stop.forEach((unsubscribe) => unsubscribe());
+  }, [token, handleAuthError]);
 
   // Auto-select External Clients for MILP vs RR whenever synced /client tabs are ready (unless manually overridden)
   useEffect(() => {
@@ -175,25 +180,26 @@ export const OpsCenterPage: React.FC = () => {
     setPairedLoadSource(readyClients.count > 0 ? "external" : "simulator");
   }, [readyClients.count, testStatus.state]);
 
-  // Countdown timer calculation
+  // Anchor each snapshot to the controller clock, then tick independently.
   useEffect(() => {
-    if (testStatus.state === "armed" && testStatus.start_at) {
-      const diff = Math.max(
-        0,
-        Math.ceil(testStatus.start_at - Date.now() / 1000)
-      );
-      setCountdown(diff);
-    } else if (
-      testStatus.state === "running" &&
-      testStatus.start_at &&
-      testStatus.duration_s
-    ) {
-      const endAt = testStatus.start_at + testStatus.duration_s;
-      const diff = Math.max(0, Math.ceil(endAt - Date.now() / 1000));
-      setCountdown(diff);
+    const { state, start_at, duration_s, server_time, cooldown_remaining_s } = testStatus;
+    const now = server_time ?? Date.now() / 1000;
+    let remaining: number;
+    if (state === "armed" && start_at != null) {
+      remaining = start_at - now;
+    } else if (state === "running" && start_at != null && duration_s != null) {
+      remaining = start_at + duration_s - now;
+    } else if (state === "cooldown") {
+      remaining = cooldown_remaining_s ?? 0;
     } else {
       setCountdown(null);
+      return;
     }
+    const deadline = performance.now() + remaining * 1000;
+    const tick = () => setCountdown(Math.max(0, Math.ceil((deadline - performance.now()) / 1000)));
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
   }, [testStatus]);
 
   const loadSummaries = useCallback(async () => {
@@ -229,7 +235,6 @@ export const OpsCenterPage: React.FC = () => {
   }, [loadSummaries]);
 
   // Reset graph when a new test starts; track session tests and refresh summaries when returning to idle/cooldown
-  const prevTestId = useRef<string | null>(null);
   const prevStateRef = useRef<string>("idle");
   useEffect(() => {
     if (testStatus.state !== "idle") {
@@ -240,18 +245,6 @@ export const OpsCenterPage: React.FC = () => {
         }
       } else if (testStatus.test_id && testStatus.test_id !== "none") {
         setSessionSingleTestId(testStatus.test_id);
-      }
-    }
-    if (
-      testStatus.test_id &&
-      testStatus.test_id !== "none" &&
-      testStatus.test_id !== prevTestId.current
-    ) {
-      prevTestId.current = testStatus.test_id;
-      if (token) {
-        void fetchLiveDispatchStats(token)
-          .then((data) => setLiveStats(data))
-          .catch((err) => handleAuthError(err));
       }
     }
     if (
@@ -451,7 +444,6 @@ export const OpsCenterPage: React.FC = () => {
       setPairedResults(null);
       setTestStatus((prev) => ({ ...prev, sent: 0, ok: 0, failed: 0 }));
       setActionMessage("Test logs and summaries cleared.");
-      void pollAll();
       void loadSummaries();
     } catch (err) {
       if (!handleAuthError(err)) {
@@ -723,7 +715,7 @@ export const OpsCenterPage: React.FC = () => {
               <span className="text-xs font-mono text-[#B45309] flex items-center gap-1.5 tabular-nums">
                 <Clock className="w-3.5 h-3.5" /> Cooldown:{" "}
                 <strong>
-                  {Math.ceil(Number(testStatus.cooldown_remaining_s ?? 0))}s
+                  {countdown ?? 0}s
                 </strong>
                 {testStatus.cooldown_reason ? ` — ${testStatus.cooldown_reason}` : ""}
               </span>

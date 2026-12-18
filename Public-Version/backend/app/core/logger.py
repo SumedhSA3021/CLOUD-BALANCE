@@ -172,15 +172,16 @@ def _ensure_csv_header(
         return
 
     with open(csv_path, newline="", encoding="utf-8") as f:
-        existing_rows = list(csv.reader(f))
+        reader = csv.reader(f)
+        current_header = next(reader, None)
+        if current_header == columns:
+            return
+        # Only legacy files need their rows read for migration.
+        existing_rows = list(reader)
 
-    if not existing_rows:
+    if current_header is None:
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             csv.writer(f).writerow(columns)
-        return
-
-    current_header = existing_rows[0]
-    if current_header == columns:
         return
 
     fallback_defaults = defaults or {}
@@ -188,7 +189,7 @@ def _ensure_csv_header(
     with open(tmp_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        for raw in existing_rows[1:]:
+        for raw in existing_rows:
             if not raw:
                 continue
             row_map = {

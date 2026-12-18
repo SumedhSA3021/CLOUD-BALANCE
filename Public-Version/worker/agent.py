@@ -238,12 +238,41 @@ class WorkerTelemetryAgent:
         if self.worker_secret:
             headers["X-Worker-Secret"] = self.worker_secret
 
-        resp = await client.post(
-            f"{self.controller_url}/api/v1/telemetry",
-            json=payload,
-            headers=headers,
-        )
-        return resp.status_code in (200, 201, 202)
+        # Retry only before delivery. A lost response may already have
+        # recorded the sample, so never replay it after a read timeout.
+        for attempt in (1, 2):
+            try:
+                resp = await client.post(
+                    f"{self.controller_url}/api/v1/telemetry",
+                    json=payload,
+                    headers=headers,
+                )
+            except (httpx.HTTPError, OSError, TimeoutError) as exc:
+                retry = attempt == 1 and isinstance(
+                    exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+                )
+                logger.warning(
+                    "telemetry_failed worker_id=%s error=%s retry=%s",
+                    self.worker_id, type(exc).__name__, retry,
+                )
+                if retry:
+                    await asyncio.sleep(0.2)
+                    continue
+                return False
+            if resp.status_code not in (200, 201, 202):
+                logger.warning("telemetry_failed worker_id=%s status=%s",
+                               self.worker_id, resp.status_code)
+                return False
+            if resp.content:
+                try:
+                    result = resp.json()
+                except ValueError:
+                    result = None
+                if isinstance(result, dict) and result.get("accepted") is False:
+                    logger.warning("telemetry_rejected worker_id=%s", self.worker_id)
+                    return False
+            return True
+        return False
 
     async def run_forever(self, max_iterations: int | None = None) -> None:
         """Continuously sample and post telemetry every `interval_sec` seconds."""
@@ -254,8 +283,11 @@ class WorkerTelemetryAgent:
                 if max_iterations is not None and iterations >= max_iterations:
                     break
                 iterations += 1
-                with contextlib.suppress(httpx.HTTPError, OSError, TimeoutError):
+                try:
                     await self.send_once(client)
+                except (httpx.HTTPError, OSError, TimeoutError) as exc:
+                    logger.warning("telemetry_cycle_failed worker_id=%s error=%s",
+                                   self.worker_id, type(exc).__name__)
                 await asyncio.sleep(self.interval_sec)
 
     def stop(self) -> None:

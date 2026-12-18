@@ -261,16 +261,17 @@ export async function submitContractTask(
 
 export async function fetchTestStatus(
   clientId?: string,
-  syncReady?: boolean
+  syncReady?: boolean,
+  signal?: AbortSignal
 ): Promise<TestStatusResponse> {
   if (clientId) {
     const params = new URLSearchParams({
       client_id: clientId,
       sync: syncReady ? "1" : "0",
     });
-    return requestJson<TestStatusResponse>(`/test/status?${params.toString()}`);
+    return requestJson<TestStatusResponse>(`/test/status?${params.toString()}`, { signal });
   }
-  return requestJson<TestStatusResponse>("/test/status");
+  return requestJson<TestStatusResponse>("/test/status", { signal });
 }
 
 export interface RegisteredClientsResponse {
@@ -280,9 +281,11 @@ export interface RegisteredClientsResponse {
 }
 
 export async function fetchRegisteredClients(
-  token: string
+  token: string,
+  signal?: AbortSignal
 ): Promise<RegisteredClientsResponse> {
   return requestJson<RegisteredClientsResponse>("/admin/test/clients", {
+    signal,
     headers: {
       Authorization: `Bearer ${token}`,
     },
@@ -433,10 +436,12 @@ export interface LiveDispatchStatsResponse {
 }
 
 export async function fetchLiveDispatchStats(
-  token: string
+  token: string,
+  signal?: AbortSignal
 ): Promise<LiveDispatchStatsResponse> {
   return requestJson<LiveDispatchStatsResponse>("/admin/stats/live", {
     method: "GET",
+    signal,
     headers: {
       Authorization: `Bearer ${token}`,
     },
